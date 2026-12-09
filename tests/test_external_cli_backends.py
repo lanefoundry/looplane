@@ -14,6 +14,7 @@ from pathlib import Path
 from looplane.backends import ExternalAgentEvent, ExternalAgentTask
 from looplane.external_cli_base import StreamJsonCliBackend
 from looplane.omp_backend import OmpBackend
+from looplane.openclaw_backend import OpenClawBackend
 from looplane.opencode_backend import OpenCodeBackend
 from looplane.pi_backend import PiBackend
 
@@ -157,6 +158,95 @@ def test_opencode_success_schema(tmp_path: Path) -> None:
     assert "".join(e.text or "" for e in messages) == "README.md\nsrc\ntests"
     assert tools and tools[0].data.get("tool") == "bash"
     assert events[0].event_type == "tool"
+
+
+OPENCLAW_OK_ENVELOPE = (
+    "{\n"
+    '  "ok": true,\n'
+    '  "status": "ok",\n'
+    '  "final": "Done editing",\n'
+    '  "payloads": [],\n'
+    '  "model": "gpt-x",\n'
+    '  "provider": "openai",\n'
+    '  "sessionId": "session-1"\n'
+    "}"
+)
+
+OPENCLAW_ERROR_ENVELOPE = (
+    '{"ok":false,"status":"error","final":"","error":{"message":"boom","kind":"agent_error"}}'
+)
+
+
+def test_openclaw_argv_shape() -> None:
+    backend = OpenClawBackend(executable="openclaw")
+    assert backend._argv("openclaw", "prompt") == (
+        "openclaw",
+        "agent",
+        "exec",
+        "prompt",
+        "--cwd",
+        ".",
+        "--json",
+        "--timeout",
+        "300",
+    )
+    with_model = OpenClawBackend(executable="openclaw", model="openai/gpt-x")
+    assert with_model._argv("openclaw", "prompt") == (
+        "openclaw",
+        "agent",
+        "exec",
+        "prompt",
+        "--cwd",
+        ".",
+        "--json",
+        "--model",
+        "openai/gpt-x",
+        "--timeout",
+        "300",
+    )
+
+
+def test_openclaw_normalizes_envelope() -> None:
+    backend = OpenClawBackend(executable="openclaw")
+    events, malformed = backend._normalize(OPENCLAW_OK_ENVELOPE)
+    assert malformed is False
+    messages = [e for e in events if e.event_type == "message"]
+    results = [e for e in events if e.event_type == "result"]
+    assert messages and messages[0].text == "Done editing"
+    assert results and results[0].data.get("ok") is True
+    assert results[0].data.get("session_id") == "session-1"
+
+
+def test_openclaw_error_envelope_marks_failure() -> None:
+    from looplane.backends import ExternalRunStatus
+
+    backend = OpenClawBackend(executable="openclaw")
+    events, malformed = backend._normalize(OPENCLAW_ERROR_ENVELOPE)
+    assert malformed is False
+    results = [e for e in events if e.event_type == "result"]
+    assert results and results[0].text == "boom"
+    assert results[0].data.get("ok") is False
+    status, reason = backend._status_from_events(events, returncode=0)
+    assert status is ExternalRunStatus.FAILED
+    assert reason == "external_agent_error"
+
+
+def test_openclaw_rejects_non_envelope_json_and_tolerates_plain_text() -> None:
+    backend = OpenClawBackend(executable="openclaw")
+    events, malformed = backend._normalize('{"unexpected":true}')
+    assert events == ()
+    assert malformed is True
+
+    events, malformed = backend._normalize("plain final text")
+    assert malformed is False
+    assert events and events[0].text == "plain final text"
+
+
+def test_openclaw_end_to_end_fake_cli(tmp_path: Path) -> None:
+    backend = OpenClawBackend(executable="openclaw")
+    result = _normalized_via_run(backend, OPENCLAW_OK_ENVELOPE, tmp_path)
+    assert result.status.value == "completed"
+    assert result.summary == "Done editing"
 
 
 def test_pi_toolcall_end_captures_tool_name(tmp_path: Path) -> None:
