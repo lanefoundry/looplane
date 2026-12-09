@@ -100,12 +100,14 @@ auth_app = typer.Typer(help="Manage provider credentials owned by this applicati
 backend_app = typer.Typer(help="Run a clearly separated external agent backend.")
 policy_app = typer.Typer(help="Inspect effective permission policy.")
 plugin_app = typer.Typer(help="Install and inspect repository-local plugin packages.")
+mcp_app = typer.Typer(help="Manage native MCP servers (.mcp.json / user mcp.json).")
 cloudflare_app = typer.Typer(help="Operate the Cloudflare-hosted control plane.")
 cloudflare_providers_app = typer.Typer(help="Batch-configure hosted model providers.")
 app.add_typer(auth_app, name="auth")
 app.add_typer(backend_app, name="backend")
 app.add_typer(policy_app, name="policy")
 app.add_typer(plugin_app, name="plugin")
+app.add_typer(mcp_app, name="mcp")
 cloudflare_app.add_typer(cloudflare_providers_app, name="providers")
 app.add_typer(cloudflare_app, name="cloudflare")
 
@@ -837,6 +839,102 @@ def logout_mcp(
     from looplane.commands import auth
 
     return auth.logout_mcp(server=server)
+
+
+@mcp_app.command("add", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+def mcp_add(
+    ctx: typer.Context,
+    name: Annotated[str, typer.Argument(help="MCP server name (letters, digits, _ and -)")],
+    scope: Annotated[
+        str,
+        typer.Option("--scope", help="project (.mcp.json) or user (user mcp.json)"),
+    ] = "project",
+    url: Annotated[str | None, typer.Option("--url", help="Streamable HTTP URL")] = None,
+    env: Annotated[
+        list[str] | None,
+        typer.Option("--env", help="KEY=VALUE for a stdio server; repeatable"),
+    ] = None,
+    header: Annotated[
+        list[str] | None,
+        typer.Option("--header", help="KEY=VALUE header for an HTTP server; repeatable"),
+    ] = None,
+    bearer_token_env_var: Annotated[
+        str | None,
+        typer.Option("--bearer-token-env-var", help="Env var holding the HTTP bearer token"),
+    ] = None,
+    repository: Annotated[
+        Path | None,
+        typer.Option("--repo", "--cd", "-C", exists=True, file_okay=False),
+    ] = None,
+) -> None:
+    "Add an MCP server and allowlist it for this looplane install."
+    from looplane.commands import mcp
+
+    return mcp.mcp_add(
+        name,
+        repository=repository or Path.cwd(),
+        scope=scope,
+        url=url,
+        trailing=list(ctx.args),
+        env_items=env or [],
+        header_items=header or [],
+        bearer_token_env_var=bearer_token_env_var,
+    )
+
+
+@mcp_app.command("list")
+def mcp_list(
+    repository: Annotated[
+        Path | None,
+        typer.Option("--repo", "--cd", "-C", exists=True, file_okay=False),
+    ] = None,
+) -> None:
+    "List configured MCP servers with their local allowlist/OAuth status."
+    from looplane.commands import mcp
+
+    return mcp.mcp_list(repository=repository or Path.cwd())
+
+
+@mcp_app.command("remove")
+def mcp_remove(
+    name: Annotated[str, typer.Argument(help="MCP server name")],
+    repository: Annotated[
+        Path | None,
+        typer.Option("--repo", "--cd", "-C", exists=True, file_okay=False),
+    ] = None,
+) -> None:
+    "Remove an MCP server from project/user config and the allowlist."
+    from looplane.commands import mcp
+
+    return mcp.mcp_remove(name, repository=repository or Path.cwd())
+
+
+@mcp_app.command("enable")
+def mcp_enable(
+    name: Annotated[str, typer.Argument(help="MCP server name")],
+    repository: Annotated[
+        Path | None,
+        typer.Option("--repo", "--cd", "-C", exists=True, file_okay=False),
+    ] = None,
+) -> None:
+    "Allowlist a configured MCP server so it may spawn."
+    from looplane.commands import mcp
+
+    return mcp.mcp_set_enabled(name, repository=repository or Path.cwd(), enabled=True)
+
+
+@mcp_app.command("disable")
+def mcp_disable(
+    name: Annotated[str, typer.Argument(help="MCP server name")],
+    repository: Annotated[
+        Path | None,
+        typer.Option("--repo", "--cd", "-C", exists=True, file_okay=False),
+    ] = None,
+) -> None:
+    "Remove a configured MCP server from the persisted allowlist."
+    from looplane.commands import mcp
+
+    return mcp.mcp_set_enabled(name, repository=repository or Path.cwd(), enabled=False)
 
 
 @auth_app.command("set-key")

@@ -41,6 +41,8 @@ MAX_ALLOW_RULE_CHARS = 1024
 MAX_FALLBACK_MODELS = 8
 MAX_FALLBACK_MODEL_CHARS = 256
 MAX_SANDBOX_READ_ROOTS = 64
+MAX_MCP_ALLOWLIST = 64
+MAX_MCP_ALLOWLIST_NAME_CHARS = 128
 SUPPORTED_SANDBOX_PROFILES = frozenset({"verification"})
 SUPPORTED_SANDBOX_BACKENDS = frozenset({"auto", "bubblewrap", "landlock"})
 SUPPORTED_THINKING_LEVELS = frozenset(
@@ -66,6 +68,10 @@ class CliConfig(BaseModel):
     fallback_models: tuple[str, ...] = ()
     sandbox_read_roots: tuple[str, ...] = ()
     thinking_level: str | None = None
+    # MCP servers the operator explicitly approved (project .mcp.json / user
+    # mcp.json). Persisted here so approval survives new shells; the
+    # LOOPLANE_MCP_ALLOWLIST env var is still honored and unioned at load time.
+    mcp_allowlist: tuple[str, ...] = ()
 
     @field_validator("runtime")
     @classmethod
@@ -202,6 +208,23 @@ class CliConfig(BaseModel):
             choices = ", ".join(sorted(SUPPORTED_THINKING_LEVELS))
             raise ValueError(f"thinking_level must be one of: {choices}")
         return value
+
+    @field_validator("mcp_allowlist")
+    @classmethod
+    def validate_mcp_allowlist(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if len(value) > MAX_MCP_ALLOWLIST:
+            raise ValueError(f"mcp_allowlist cannot contain more than {MAX_MCP_ALLOWLIST} entries")
+        normalized: list[str] = []
+        for name in value:
+            entry = _normalized(name)
+            assert entry is not None
+            if len(entry) > MAX_MCP_ALLOWLIST_NAME_CHARS or not entry.isprintable():
+                raise ValueError("mcp_allowlist entries must be short printable server names")
+            # Same charset NativeMcpServerConfig enforces for server names.
+            if not all(character.isalnum() or character in "_-" for character in entry):
+                raise ValueError("mcp_allowlist entries may contain only letters, digits, _ and -")
+            normalized.append(entry)
+        return tuple(dict.fromkeys(normalized))
 
     @field_validator("api_url")
     @classmethod

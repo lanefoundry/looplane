@@ -2010,6 +2010,89 @@ def test_mcp_status_and_logout_use_looplane_owned_grant(tmp_path: Path, monkeypa
     assert "not configured" in missing.output
 
 
+def test_mcp_add_stdio_writes_project_config_and_allowlist(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("LOOPLANE_MCP_ALLOWLIST", raising=False)
+
+    result = CliRunner().invoke(
+        cli.app,
+        ["mcp", "add", "mem", "--repo", str(tmp_path), "--", "npx", "-y", "srv", "--flag"],
+    )
+
+    assert result.exit_code == 0, result.output
+    data = json.loads((tmp_path / ".mcp.json").read_text(encoding="utf-8"))
+    assert data["mcpServers"]["mem"] == {"command": "npx", "args": ["-y", "srv", "--flag"]}
+    saved = json.loads(Path(os.environ["LOOPLANE_CONFIG"]).read_text(encoding="utf-8"))
+    assert saved["mcp_allowlist"] == ["mem"]
+
+
+def test_mcp_add_url_bearer_and_transport_validation(tmp_path: Path) -> None:
+    ok = CliRunner().invoke(
+        cli.app,
+        [
+            "mcp",
+            "add",
+            "remote",
+            "--repo",
+            str(tmp_path),
+            "--url",
+            "https://example.com/mcp",
+            "--bearer-token-env-var",
+            "MY_TOKEN",
+        ],
+    )
+    assert ok.exit_code == 0, ok.output
+    data = json.loads((tmp_path / ".mcp.json").read_text(encoding="utf-8"))
+    assert data["mcpServers"]["remote"] == {
+        "url": "https://example.com/mcp",
+        "bearerTokenEnvVar": "MY_TOKEN",
+    }
+
+    both = CliRunner().invoke(
+        cli.app,
+        ["mcp", "add", "x", "--repo", str(tmp_path), "--url", "https://e.example/mcp", "--", "npx"],
+    )
+    assert both.exit_code != 0
+    neither = CliRunner().invoke(cli.app, ["mcp", "add", "x", "--repo", str(tmp_path)])
+    assert neither.exit_code != 0
+    insecure = CliRunner().invoke(
+        cli.app,
+        ["mcp", "add", "x", "--repo", str(tmp_path), "--url", "http://example.com/mcp"],
+    )
+    assert insecure.exit_code != 0
+
+
+def test_mcp_user_scope_list_disable_remove_lifecycle(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("LOOPLANE_MCP_ALLOWLIST", raising=False)
+    runner = CliRunner()
+
+    added = runner.invoke(
+        cli.app,
+        ["mcp", "add", "utool", "--repo", str(tmp_path), "--scope", "user", "--", "npx", "srv"],
+    )
+    assert added.exit_code == 0, added.output
+    assert not (tmp_path / ".mcp.json").exists()
+
+    listed = runner.invoke(cli.app, ["mcp", "list", "--repo", str(tmp_path)])
+    assert listed.exit_code == 0, listed.output
+    assert "utool" in listed.output and "[user]" in listed.output
+    assert "allowlisted" in listed.output
+
+    disabled = runner.invoke(cli.app, ["mcp", "disable", "utool", "--repo", str(tmp_path)])
+    assert disabled.exit_code == 0, disabled.output
+    listed = runner.invoke(cli.app, ["mcp", "list", "--repo", str(tmp_path)])
+    assert "not allowlisted" in listed.output
+
+    removed = runner.invoke(cli.app, ["mcp", "remove", "utool", "--repo", str(tmp_path)])
+    assert removed.exit_code == 0, removed.output
+    saved = json.loads(Path(os.environ["LOOPLANE_CONFIG"]).read_text(encoding="utf-8"))
+    assert saved["mcp_allowlist"] == []
+
+    missing = runner.invoke(cli.app, ["mcp", "remove", "utool", "--repo", str(tmp_path)])
+    assert missing.exit_code != 0
+    unknown_disable = runner.invoke(cli.app, ["mcp", "disable", "nope", "--repo", str(tmp_path)])
+    assert unknown_disable.exit_code != 0
+
+
 def test_mcp_manual_login_hides_callback_and_persists_app_grant(
     tmp_path: Path, monkeypatch
 ) -> None:

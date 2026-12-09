@@ -15,6 +15,7 @@ def _isolated_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     so tests neither pollute it nor read entries from it."""
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config-home"))
     monkeypatch.setenv("LOOPLANE_CONFIG", str(tmp_path / "config" / "config.json"))
     monkeypatch.delenv("PCA_CONFIG", raising=False)
 

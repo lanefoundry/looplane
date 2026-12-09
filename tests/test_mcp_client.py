@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import stat
 import sys
 import time
@@ -18,9 +19,13 @@ from looplane.mcp_client import (
     McpOAuthCredentialStore,
     NativeMcpOAuthConfig,
     discover_http_auth_metadata,
+    load_all_mcp_server_configs,
     load_native_mcp_server_configs,
     mcp_oauth_credential_path,
+    mcp_user_config_path,
     parse_mcp_oauth_callback,
+    remove_mcp_server,
+    upsert_mcp_server,
 )
 from looplane.policy import SafePathPolicy
 from looplane.runtime_registry import RUNTIME_REGISTRY, RuntimeCapability
@@ -849,3 +854,73 @@ def test_tool_executor_refreshes_mcp_tool_list_and_call_mapping(tmp_path: Path) 
 
 def test_looplane_agent_advertises_native_mcp_capability() -> None:
     assert RuntimeCapability.MCP in RUNTIME_REGISTRY["looplane-agent"].capabilities
+
+
+def test_load_all_merges_user_scope_under_project(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    user_path = mcp_user_config_path()
+    user_path.parent.mkdir(parents=True)
+    user_path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "shared": {"url": "https://user.example/mcp"},
+                    "useronly": {"command": "user-cmd"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "shared": {"command": "project-cmd"},
+                    "projonly": {"command": "x", "enabled": False},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    entries = {entry.config.name: entry for entry in load_all_mcp_server_configs(tmp_path)}
+
+    assert entries["shared"].scope == "project"
+    assert entries["shared"].config.command == "project-cmd"
+    assert entries["useronly"].scope == "user"
+    assert entries["projonly"].config.enabled is False
+
+
+def test_native_load_uses_persisted_config_allowlist(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("LOOPLANE_MCP_ALLOWLIST", raising=False)
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"srv": {"command": "npx"}}}),
+        encoding="utf-8",
+    )
+    config_path = Path(os.environ["LOOPLANE_CONFIG"])
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(json.dumps({"mcp_allowlist": ["srv"]}), encoding="utf-8")
+
+    assert [config.name for config in load_native_mcp_server_configs(tmp_path)] == ["srv"]
+    # An explicit allowlist stays verbatim: empty means nothing spawns, even with
+    # a persisted approval on disk.
+    assert load_native_mcp_server_configs(tmp_path, allowlist=()) == ()
+
+
+def test_upsert_and_remove_roundtrip_never_clobbers_malformed_file(tmp_path: Path) -> None:
+    path = tmp_path / ".mcp.json"
+    upsert_mcp_server(path, "a", {"command": "npx", "args": ["-y", "x"]})
+    upsert_mcp_server(path, "b", {"url": "https://example.com/mcp"})
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["mcpServers"]["a"] == {"command": "npx", "args": ["-y", "x"]}
+    assert set(data["mcpServers"]) == {"a", "b"}
+
+    assert remove_mcp_server(path, "a") is True
+    assert remove_mcp_server(path, "a") is False
+    assert set(json.loads(path.read_text(encoding="utf-8"))["mcpServers"]) == {"b"}
+
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(McpError):
+        upsert_mcp_server(path, "c", {"command": "x"})
+    assert path.read_text(encoding="utf-8") == "{not json"

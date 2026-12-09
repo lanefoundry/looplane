@@ -1531,6 +1531,109 @@ class looplaneApp(App[RunResult | None]):
         self._refresh_context()
         self.query_one("#status", Static).update(f"Using provider · {provider}")
 
+    def _show_mcp_selector(self) -> None:
+        if self._runtime() != "looplane-agent":
+            self.query_one("#status", Static).update(
+                "MCP applies to the looplane runtime · /runtime looplane to switch"
+            )
+            return
+        entries = self._mcp_entries()
+        if entries is None:
+            return
+        if not entries:
+            self.query_one("#status", Static).update(
+                "No MCP servers configured · run `looplane mcp add <name> -- <command...>` first"
+            )
+            return
+        from looplane.mcp_client import effective_mcp_allowlist
+
+        allowed = effective_mcp_allowlist()
+        self._show_inline_selector(
+            command="mcp",
+            title="MCP servers",
+            description=(
+                "Toggle which configured MCP servers may spawn for looplane-agent. "
+                "Selecting an entry flips its allowlist state for the next turn."
+            ),
+            options=tuple(
+                InlineSelectorOption(
+                    value=entry.config.name,
+                    label=entry.config.name,
+                    description=(
+                        f"{entry.scope} · "
+                        f"{'allowlisted' if entry.config.name in allowed else 'not allowlisted'}"
+                        f"{'' if entry.config.enabled else ' · disabled in config'}"
+                    ),
+                    selected=entry.config.name in allowed,
+                )
+                for entry in entries
+            ),
+        )
+
+    def _mcp_entries(self):
+        from looplane.mcp_client import McpError, load_all_mcp_server_configs
+
+        try:
+            return load_all_mcp_server_configs(self.repository)
+        except McpError as exc:
+            self.query_one("#status", Static).update(f"MCP config error: {exc}")
+            return None
+
+    @work(exclusive=True, group="configuration")
+    async def _apply_mcp_command(self, requested: str) -> None:
+        token = self._binding.capture()
+        if self._runtime() != "looplane-agent":
+            self.query_one("#status", Static).update(
+                "MCP applies to the looplane runtime · /runtime looplane first"
+            )
+            return
+        name = requested.strip()
+        entries = self._mcp_entries()
+        if entries is None:
+            return
+        known = {entry.config.name for entry in entries}
+        if name not in known:
+            choices = ", ".join(sorted(known)) if known else "none configured"
+            self.query_one("#status", Static).update(
+                f"Unknown MCP server: {name} · configured: {choices}"
+            )
+            return
+        from looplane.mcp_client import allowlist_from_env, effective_mcp_allowlist
+
+        env_allowed = allowlist_from_env()
+        was_allowed = name in effective_mcp_allowlist()
+        persisted = [entry for entry in self.config.mcp_allowlist if entry != name]
+        if was_allowed:
+            # Disabling only drops the persisted approval; the env allowlist can
+            # still keep the server enabled on its own.
+            now_allowed = name in env_allowed
+        else:
+            persisted = [*persisted, name]
+            now_allowed = True
+        previous_config = self.config
+        self.config = self.config.model_copy(update={"mcp_allowlist": tuple(persisted)})
+        try:
+            await self._persist_default_config()
+            if not self._binding.current(token):
+                return
+            await self.aclose_resources()
+            if not self._binding.current(token):
+                return
+        except Exception as exc:  # noqa: BLE001 - restore prior config and report
+            if not self._binding.current(token):
+                return
+            self.config = previous_config
+            self.query_one("#status", Static).update(f"MCP toggle failed: {exc}")
+            return
+        still_env = now_allowed and name in env_allowed and name not in persisted
+        verb = "enabled" if now_allowed else "disabled"
+        note = (
+            "still enabled by LOOPLANE_MCP_ALLOWLIST" if still_env else "applies from the next turn"
+        )
+        detail = f"{name} · {note}"
+        self._write_timeline(f"MCP server {verb}", detail)
+        self.query_one("#status", Static).update(f"MCP server {verb} · {name}")
+
     def _show_fallback_selector(self) -> None:
         current = self.config.fallback_models
         if current:
@@ -1727,6 +1830,8 @@ class looplaneApp(App[RunResult | None]):
             self._apply_runtime_command(value)
         elif kind == "provider":
             self._apply_provider_command(value)
+        elif kind == "mcp":
+            self._apply_mcp_command(value)
         elif kind == "permissions":
             self._apply_permission_command(value)
         elif kind == "thinking":
@@ -1901,6 +2006,12 @@ class looplaneApp(App[RunResult | None]):
                 self._apply_provider_command(argument)
             else:
                 self._show_provider_selector()
+            return
+        if command is SlashCommand.MCP:
+            if argument:
+                self._apply_mcp_command(argument)
+            else:
+                self._show_mcp_selector()
             return
         if command is SlashCommand.MODEL:
             if argument:

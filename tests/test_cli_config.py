@@ -56,6 +56,7 @@ async def test_cli_config_round_trip_is_strict_non_secret_and_private(tmp_path: 
         "sandbox_backend",
         "sandbox_read_roots",
         "thinking_level",
+        "mcp_allowlist",
     }
 
 

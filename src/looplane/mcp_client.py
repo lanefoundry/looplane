@@ -385,40 +385,175 @@ def allowlist_from_env(value: str | None = None) -> frozenset[str]:
     return frozenset(item.strip() for item in raw.split(",") if item.strip())
 
 
+def persisted_mcp_allowlist() -> frozenset[str]:
+    """Allowlist persisted in the CLI config; empty when unreadable (fail closed)."""
+
+    try:
+        from looplane.cli_config import load_cli_config
+
+        return frozenset(load_cli_config().mcp_allowlist)
+    except Exception:  # noqa: BLE001 - a broken config must not widen the allowlist
+        return frozenset()
+
+
+def effective_mcp_allowlist(explicit: Iterable[str] | None = None) -> frozenset[str]:
+    """The allowlist governing which configured servers may spawn.
+
+    An explicit allowlist (tests, ``auth login-mcp``) is taken verbatim. Otherwise
+    the persisted operator approvals (CLI config) union the
+    ``LOOPLANE_MCP_ALLOWLIST`` env var, so an approval made once — via
+    ``looplane mcp add`` or the TUI ``/mcp`` toggle — survives new shells.
+    """
+
+    if explicit is not None:
+        return frozenset(explicit)
+    return allowlist_from_env() | persisted_mcp_allowlist()
+
+
+def mcp_user_config_path() -> Path:
+    """User-scope MCP config file (same config root as the CLI config)."""
+
+    config_root = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return config_root / "looplane" / "mcp.json"
+
+
+@dataclass(frozen=True)
+class McpServerEntry:
+    """One configured MCP server and where it was defined."""
+
+    config: NativeMcpServerConfig
+    scope: str  # "project" (.mcp.json) or "user" (user mcp.json)
+
+
+def _read_mcp_servers(path: Path) -> dict[str, NativeMcpServerConfig]:
+    """Parse every server in one config file, including disabled entries."""
+
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise McpError(f"could not read {path.name}: {exc}") from exc
+    servers = payload.get("mcpServers") if isinstance(payload, Mapping) else None
+    if not isinstance(servers, Mapping):
+        raise McpError(f"{path.name} must contain an object mcpServers field")
+    configs: dict[str, NativeMcpServerConfig] = {}
+    for name, server_payload in servers.items():
+        if not isinstance(server_payload, Mapping):
+            raise McpError(f"MCP server {name!r} must be an object")
+        configs[str(name)] = NativeMcpServerConfig(name=str(name), **dict(server_payload))
+    return configs
+
+
+def load_all_mcp_server_configs(repository: Path) -> tuple[McpServerEntry, ...]:
+    """Every configured MCP server, user scope first, project scope winning ties.
+
+    No allowlist filtering: callers that only list/toggle use this directly, while
+    the runtime loader filters through :func:`load_native_mcp_server_configs`.
+    """
+
+    merged: dict[str, McpServerEntry] = {}
+    for scope, path in (
+        ("user", mcp_user_config_path()),
+        ("project", repository / MCP_CONFIG_FILE),
+    ):
+        for name, config in _read_mcp_servers(path).items():
+            merged[name] = McpServerEntry(config=config, scope=scope)
+    return tuple(merged[name] for name in sorted(merged))
+
+
 def load_native_mcp_server_configs(
     repository: Path,
     *,
     allowlist: Iterable[str] | None = None,
 ) -> tuple[NativeMcpServerConfig, ...]:
-    """Load allowlisted MCP server configs from ``.mcp.json``.
+    """Load allowlisted, enabled MCP server configs (project overrides user).
 
-    The default allowlist is empty, so project config never spawns a process
-    unless the operator explicitly opts into named servers.
+    The default allowlist comes from the persisted operator approvals unioned
+    with ``LOOPLANE_MCP_ALLOWLIST``; with neither set it is empty, so project
+    config never spawns a process unless the operator explicitly opts in.
     """
 
-    allowed = frozenset(allowlist_from_env() if allowlist is None else allowlist)
+    allowed = effective_mcp_allowlist(allowlist)
     if not allowed:
         return ()
-    config_path = repository / MCP_CONFIG_FILE
-    if not config_path.is_file():
-        return ()
+    return tuple(
+        entry.config
+        for entry in load_all_mcp_server_configs(repository)
+        if entry.config.name in allowed and entry.config.enabled
+    )
+
+
+def _read_mcp_payload(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
     try:
-        payload = json.loads(config_path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise McpError(f"could not read {MCP_CONFIG_FILE}: {exc}") from exc
-    servers = payload.get("mcpServers") if isinstance(payload, Mapping) else None
-    if not isinstance(servers, Mapping):
-        raise McpError(f"{MCP_CONFIG_FILE} must contain an object mcpServers field")
-    configs: list[NativeMcpServerConfig] = []
-    for name, server_payload in servers.items():
-        if name not in allowed:
-            continue
-        if not isinstance(server_payload, Mapping):
-            raise McpError(f"MCP server {name!r} must be an object")
-        config = NativeMcpServerConfig(name=str(name), **dict(server_payload))
-        if config.enabled:
-            configs.append(config)
-    return tuple(configs)
+        raise McpError(f"could not read {path.name}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise McpError(f"{path.name} must contain a JSON object")
+    servers = payload.get("mcpServers", {})
+    if not isinstance(servers, dict):
+        raise McpError(f"{path.name} must contain an object mcpServers field")
+    return payload
+
+
+def _write_mcp_payload(path: Path, payload: Mapping[str, Any], *, private: bool) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        data = (json.dumps(dict(payload), indent=2) + "\n").encode()
+        with os.fdopen(descriptor, "wb", closefd=True) as stream:
+            descriptor = -1
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, 0o600 if private else 0o644)
+        os.replace(temporary, path)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        with contextlib.suppress(FileNotFoundError):
+            temporary.unlink()
+
+
+def upsert_mcp_server(
+    path: Path, name: str, server_payload: Mapping[str, Any], *, private: bool = False
+) -> None:
+    """Validate and insert/replace one ``mcpServers`` entry, preserving other keys.
+
+    A malformed existing file raises :class:`McpError` instead of being clobbered.
+    """
+
+    NativeMcpServerConfig(name=name, **dict(server_payload))  # validate before writing
+    payload = _read_mcp_payload(path)
+    servers = dict(payload.get("mcpServers") or {})
+    servers[name] = dict(server_payload)
+    payload["mcpServers"] = servers
+    _write_mcp_payload(path, payload, private=private)
+
+
+def remove_mcp_server(path: Path, name: str) -> bool:
+    """Remove one ``mcpServers`` entry; deletes the file when nothing else remains."""
+
+    if not path.is_file():
+        return False
+    payload = _read_mcp_payload(path)
+    servers = dict(payload.get("mcpServers") or {})
+    if name not in servers:
+        return False
+    del servers[name]
+    if servers:
+        payload["mcpServers"] = servers
+        _write_mcp_payload(path, payload, private=path == mcp_user_config_path())
+    elif set(payload) <= {"mcpServers"}:
+        path.unlink()
+    else:
+        payload["mcpServers"] = {}
+        _write_mcp_payload(path, payload, private=path == mcp_user_config_path())
+    return True
 
 
 def native_mcp_tool_name(server_name: str, tool_name: str) -> str:
