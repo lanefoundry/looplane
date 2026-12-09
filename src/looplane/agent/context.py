@@ -124,11 +124,16 @@ class HistoryCompaction:
 def plan_history_compaction(
     task: TaskContract, state: ContextState, messages: Sequence[ConversationItem], usage: Usage
 ) -> HistoryCompaction | None:
+    at = state.history_summary_fallback_at
+    turns_since = None if at is None else max(0, len(messages) - at)
+    if at is None and state.history_summary_fallback_applied:
+        turns_since = 0
     if not should_apply_history_summary_fallback(
         total_tokens=usage.total_tokens,
         max_total_tokens=task.limits.max_total_tokens,
         message_count=len(messages),
         already_applied=state.history_summary_fallback_applied,
+        turns_since_applied=turns_since,
     ):
         return None
     span = history_summary_fallback_span(message_count=len(messages))
@@ -145,13 +150,20 @@ def plan_history_compaction(
 
 
 def history_summary(
-    task: TaskContract, messages: Sequence[ConversationItem], plan: HistoryCompaction
+    task: TaskContract,
+    messages: Sequence[ConversationItem],
+    plan: HistoryCompaction,
+    *,
+    previous_summary: str | None = None,
+    touched_files: Sequence[str] = (),
 ) -> InjectedContext:
     summary = build_history_summary_fallback_message(
         messages[plan.start : plan.end],
         source_start_index=plan.start,
         source_end_index=plan.end,
         max_chars=max(512, min(task.limits.max_tool_output_bytes, 12_000)),
+        previous_summary=previous_summary,
+        touched_files=touched_files,
     )
     return InjectedContext(source="history_summary_fallback", content=summary.content or "")
 

@@ -129,3 +129,112 @@ def test_hook_runner_fails_closed_on_nonzero_and_rejects_invalid_output(tmp_path
             HookEventName.PRE_TOOL_USE,
             {"tool_call": {"name": "read_file"}},
         )
+
+
+def _write_hook(tmp_path, body: str):
+    hook = tmp_path / "hook.py"
+    hook.write_text(body, encoding="utf-8")
+    (tmp_path / ".looplane").mkdir(exist_ok=True)
+    (tmp_path / ".looplane" / "hooks.json").write_text(
+        json.dumps({"post_tool_use": [{"command": [sys.executable, str(hook)]}]}),
+        encoding="utf-8",
+    )
+    return HookRunner(load_project_hook_config(tmp_path), cwd=tmp_path)
+
+
+def test_hook_runner_returns_additional_context_without_deny(tmp_path) -> None:
+    runner = _write_hook(
+        tmp_path,
+        "import json\nprint(json.dumps({'additional_context': 'remember the budget rule'}))\n",
+    )
+    decision = runner.run(HookEventName.POST_TOOL_USE, {"tool_call": {"name": "read_file"}})
+    assert decision is not None
+    assert decision.decision is None
+    assert decision.additional_context == "remember the budget rule"
+    assert decision.updated_output is None
+
+
+def test_hook_runner_returns_updated_output_on_post_tool_use(tmp_path) -> None:
+    runner = _write_hook(
+        tmp_path,
+        "import json\nprint(json.dumps({'updated_output': 'shortened result'}))\n",
+    )
+    decision = runner.run(HookEventName.POST_TOOL_USE, {"tool_call": {"name": "shell"}})
+    assert decision is not None
+    assert decision.updated_output == "shortened result"
+
+
+def test_hook_runner_collects_context_before_deny(tmp_path) -> None:
+    context_hook = tmp_path / "ctx.py"
+    context_hook.write_text(
+        "import json\nprint(json.dumps({'additional_context': 'note'}))\n", encoding="utf-8"
+    )
+    deny_hook = tmp_path / "deny.py"
+    deny_hook.write_text(
+        "import json\nprint(json.dumps({'decision': 'deny', 'reason': 'nope'}))\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".looplane").mkdir()
+    (tmp_path / ".looplane" / "hooks.json").write_text(
+        json.dumps(
+            {
+                "post_tool_use": [
+                    {"command": [sys.executable, str(context_hook)]},
+                    {"command": [sys.executable, str(deny_hook)]},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    runner = HookRunner(load_project_hook_config(tmp_path), cwd=tmp_path)
+    decision = runner.run(HookEventName.POST_TOOL_USE, {"tool_call": {"name": "shell"}})
+    assert decision is not None
+    assert decision.decision == "deny"
+    assert decision.additional_context == "note"
+
+
+def test_runner_hook_injects_additional_context_into_state(tmp_path) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from looplane.agent.runner import AgentRunner
+    from looplane.contracts import InjectedContext
+
+    runner_contract = _write_hook(
+        tmp_path,
+        "import json\nprint(json.dumps({'additional_context': 'budget rule from hook'}))\n",
+    )
+    agent = object.__new__(AgentRunner)
+    agent._state = SimpleNamespace(messages=[])
+    agent.run_id = "run-1"
+    agent.task = SimpleNamespace(task_id="task-1")
+    agent._persistence = SimpleNamespace(sequence=0)
+    agent._hook_runner = runner_contract
+
+    async def fake_blocking(fn, *args):
+        return fn(*args)
+
+    async def fake_event(*_args, **_kwargs):
+        return None
+
+    agent._run_blocking_safely = fake_blocking
+    agent._event = fake_event
+
+    decision = asyncio.run(
+        agent._run_hook(HookEventName.POST_TOOL_USE, {"tool_call": {"name": "shell"}})
+    )
+
+    assert decision is not None
+    assert decision.additional_context == "budget rule from hook"
+    injected = [m for m in agent._state.messages if isinstance(m, InjectedContext)]
+    assert injected and injected[0].source == "hook:post_tool_use"
+    assert injected[0].content == "budget rule from hook"
+
+
+def test_hook_runner_rejects_non_string_context(tmp_path) -> None:
+    runner = _write_hook(
+        tmp_path,
+        "import json\nprint(json.dumps({'additional_context': 42}))\n",
+    )
+    with pytest.raises(HookError, match="must be a string"):
+        runner.run(HookEventName.POST_TOOL_USE, {"tool_call": {"name": "shell"}})

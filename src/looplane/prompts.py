@@ -329,6 +329,32 @@ def _summary_line(item: ConversationItem, index: int, *, max_field_chars: int) -
     return f"- #{index} {item.role}: {content!r}{suffix}"
 
 
+def prune_tool_result_items(
+    items: Sequence[ConversationItem], *, max_chars: int = 2_000
+) -> tuple[tuple[ConversationItem, ...], int]:
+    """Tier-1 compaction: stub oversized old tool results before any summarization.
+
+    Mirrors the cheapest-first tiering used by mature harnesses: replacing stale
+    tool output with a stub costs no model call and often relieves pressure on
+    its own. Only ``ToolObservation`` content is pruned; messages are untouched.
+    """
+
+    if max_chars < 80:
+        raise ValueError("max_chars must be at least 80")
+    pruned: list[ConversationItem] = []
+    count = 0
+    for item in items:
+        if isinstance(item, ToolObservation) and len(item.content or "") > max_chars:
+            stub = (
+                f"[tool output pruned by compaction: {len(item.content)} chars, tool={item.name}]"
+            )
+            pruned.append(item.model_copy(update={"content": stub}))
+            count += 1
+        else:
+            pruned.append(item)
+    return tuple(pruned), count
+
+
 def build_history_summary_fallback_message(
     items: Sequence[ConversationItem],
     *,
@@ -336,8 +362,15 @@ def build_history_summary_fallback_message(
     source_end_index: int,
     max_chars: int = 12_000,
     max_field_chars: int = 800,
+    previous_summary: str | None = None,
+    touched_files: Sequence[str] = (),
 ) -> Message:
-    """Compose a bounded deterministic summary of older native-loop history."""
+    """Compose a bounded deterministic summary of older native-loop history.
+
+    Iterative compaction: when a previous summary exists it is carried forward
+    (bounded) ahead of the new span so repeated compactions accumulate rather
+    than replace, mirroring mature harnesses' previous-summary field.
+    """
 
     if source_start_index < 0 or source_end_index < source_start_index:
         raise ValueError("source indexes must form a valid half-open span")
@@ -356,6 +389,13 @@ def build_history_summary_fallback_message(
         f"Compacted source message indexes: {source_start_index}..{source_end_index - 1}",
         "Bounded old-history summary:",
     ]
+    if previous_summary and previous_summary.strip():
+        merged = previous_summary.strip().replace("\n", "\\n")
+        if len(merged) > 2_000:
+            merged = merged[:1_997].rstrip() + "..."
+        lines.append(f"Previous summary (superseded by this compaction): {merged!r}")
+    if touched_files:
+        lines.append("Files touched in earlier history: " + ", ".join(touched_files[:24]))
     for offset, item in enumerate(items, start=source_start_index):
         lines.append(_summary_line(item, offset, max_field_chars=max_field_chars))
 

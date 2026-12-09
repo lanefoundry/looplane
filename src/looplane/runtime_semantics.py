@@ -123,15 +123,30 @@ def should_apply_history_summary_fallback(
     total_tokens: int,
     max_total_tokens: int | None,
     message_count: int,
-    already_applied: bool,
+    already_applied: bool = False,
+    turns_since_applied: int | None = None,
+    min_turns_between: int = 8,
     trigger_ratio: float = 0.85,
     protected_head_items: int = 2,
     retained_tail_items: int = 4,
     min_summarized_items: int = 2,
 ) -> bool:
-    """Return whether the native loop should replace older history with a summary."""
+    """Return whether the native loop should replace older history with a summary.
 
-    if already_applied:
+    Iterative compaction: after a first application the fallback may fire again
+    once at least ``min_turns_between`` further items have accumulated, so a
+    long run that rebuilds pressure after compaction still gets relieved
+    instead of hitting the hard budget wall.
+    """
+
+    if min_turns_between < 0:
+        raise ValueError("min_turns_between cannot be negative")
+    if turns_since_applied is not None:
+        if turns_since_applied < 0:
+            raise ValueError("turns_since_applied cannot be negative")
+        if turns_since_applied < min_turns_between:
+            return False
+    elif already_applied:
         return False
     if protected_head_items < 0:
         raise ValueError("protected_head_items cannot be negative")

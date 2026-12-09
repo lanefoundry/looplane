@@ -13,6 +13,7 @@ from looplane.prompts import (
     build_context_pressure_reminder,
     build_history_summary_fallback_message,
     build_workspace_context_reminder,
+    prune_tool_result_items,
     render_interaction_prompt_context,
     render_prompt_sections,
     render_runtime_prompt_context,
@@ -198,6 +199,35 @@ def test_history_summary_fallback_message_is_versioned_and_bounded() -> None:
     assert "assistant" in message.content
     assert "tool read_file" in message.content
     assert len(message.content) <= 700
+
+
+def test_prune_tool_result_items_stubs_only_oversized_tool_outputs() -> None:
+    big = ToolObservation(tool_call_id="c1", name="shell", ok=True, content="x" * 5_000)
+    small = ToolObservation(tool_call_id="c2", name="read_file", ok=True, content="tiny")
+    message = Message(role="user", content="y" * 5_000)
+
+    pruned, count = prune_tool_result_items([big, small, message], max_chars=2_000)
+
+    assert count == 1
+    assert pruned[0].content.startswith("[tool output pruned by compaction:")
+    assert "shell" in pruned[0].content
+    assert pruned[1] is small
+    assert pruned[2] is message
+
+
+def test_history_summary_carries_previous_summary_and_touched_files() -> None:
+    message = build_history_summary_fallback_message(
+        [Message(role="assistant", content="Did more work.")],
+        source_start_index=4,
+        source_end_index=5,
+        previous_summary="Earlier: explored the parser.",
+        touched_files=("src/app.py", "src/util.py"),
+    )
+
+    assert message.content is not None
+    assert "Previous summary (superseded by this compaction)" in message.content
+    assert "explored the parser" in message.content
+    assert "Files touched in earlier history: src/app.py, src/util.py" in message.content
 
 
 def test_workspace_context_reminder_is_versioned_deterministic_and_bounded() -> None:
