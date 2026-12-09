@@ -22,6 +22,7 @@ VENDORS = [
     ("pi", "PiBackend", "PiRunner"),
     ("omp", "OmpBackend", "OmpRunner"),
     ("openclaw", "OpenClawBackend", "OpenClawRunner"),
+    ("hermes", "HermesBackend", "HermesRunner"),
 ]
 ALIASES = [(f"{vendor}_backend", f"{vendor}_runner", old, new) for vendor, old, new in VENDORS] + [
     ("external_cli_base", "structured_cli_runner", "StreamJsonCliBackend", "StructuredCliRunner")

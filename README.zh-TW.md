@@ -16,7 +16,7 @@
 
 looplane 是給本機 repository 使用的 Python-first coding agent。它把模型能碰到的工具面縮小，所有修改都先進到固定 commit 的 disposable clone，留下可稽核的事件與 artifact，最後以實際 verification 結果作為是否完成的依據。
 
-looplane 可當作互動式的日常 CLI 使用，同時保持有界、可稽核的無頭模式供 CI 與未來的 Cloudflare 執行使用。它有兩條並行的執行路徑：本專案自己實現的原生 harness，擁有 loop、approval、sessions、tools、verification 與 model API adapters；以及明確選定的外部 coding CLI runtime（Claude Code、Codex CLI、OpenCode、Pi、OMP、OpenClaw），它們各自擁有 agent loop，但共享 looplane 的對話 UI、workspace safety、patch audit 與 verification boundary。兩條路徑從不互相偽裝。
+looplane 可當作互動式的日常 CLI 使用，同時保持有界、可稽核的無頭模式供 CI 與未來的 Cloudflare 執行使用。它有兩條並行的執行路徑：本專案自己實現的原生 harness，擁有 loop、approval、sessions、tools、verification 與 model API adapters；以及明確選定的外部 coding CLI runtime（Claude Code、Codex CLI、OpenCode、Pi、OMP、OpenClaw、Hermes Agent），它們各自擁有 agent loop，但共享 looplane 的對話 UI、workspace safety、patch audit 與 verification boundary。兩條路徑從不互相偽裝。
 
 > [!IMPORTANT]
 > looplane 目前是早期預覽版（`0.1.0`），工具契約與部署行為仍可能調整。目標中的 OSS V1 Stable Release 是 operator-hosted open-source product。looplane 不是 CAPTCHA solver，也不保證繞過所有反爬機制。
@@ -29,7 +29,7 @@ looplane 可當作互動式的日常 CLI 使用，同時保持有界、可稽核
 - Headless `looplane exec` / `looplane -p` 支援 path allowlists、精確 check commands、deterministic run bundles，以及 `looplane resume` 驗證 non-terminal runs。
 - Provider-neutral 原生 loop，支援 OpenAI-compatible APIs、Ollama、Anthropic、Gemini、Cloudflare Workers AI，以及明確標成 experimental 的 app-owned ChatGPT/Codex OAuth。
 - 首次運行的 provider 設定、本地 Ollama 發現、provider credential 儲存、即時 credential 驗證，以及支援動態模型列表。
-- 外部 runtime adapters 支援官方 Claude Code、官方 Codex CLI、OpenCode、Pi、OMP、OpenClaw，都在 disposable clones 內運行。
+- 外部 runtime adapters 支援官方 Claude Code、官方 Codex CLI、OpenCode、Pi、OMP、OpenClaw、Hermes Agent，都在 disposable clones 內運行。
 - 儲存庫本地的 `.looplane/skills/*.md`、opt-in blocking hooks、plugin manifests、IDE/LSP snapshots，以及 `editors/vscode` 下的 VS Code bridge 雛形。
 - 原生 MCP client 支援 looplane 擁有的 OAuth grants 與 MCP tools/resources 的 approval 分類。
 - 程式化 subagent 派遣與原生有界 `dispatch_subagents` fan-out，適用於 general 與 coder 子工作空間。

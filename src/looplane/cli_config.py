@@ -31,7 +31,7 @@ SUPPORTED_PROVIDERS = frozenset(
     }
 )
 SUPPORTED_RUNTIMES = frozenset(
-    {"looplane-agent", "claude-code", "codex-cli", "opencode", "pi", "omp", "openclaw"}
+    {"looplane-agent", "claude-code", "codex-cli", "opencode", "pi", "omp", "openclaw", "hermes"}
 )
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_DENY_RULES = 128
