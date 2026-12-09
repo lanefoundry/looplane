@@ -24,6 +24,7 @@ from looplane.permissions import (
     classify_command_policy,
     command_segments,
     find_critical_command_violation,
+    is_read_only_command,
     merge_permission_rule_sources,
     plan_dangerous_mode_entry,
 )
@@ -84,7 +85,7 @@ def test_command_policy_classifies_allow_ask_and_deny_with_reasons() -> None:
     assert allowed.action is CommandPolicyAction.ALLOW
     assert allowed.reason == "no suspicious command shape"
 
-    ask = classify_command_policy("git status && git diff --check", timeout_seconds=30)
+    ask = classify_command_policy("pytest -q && git diff --check", timeout_seconds=30)
     assert ask.action is CommandPolicyAction.ASK
     assert "compound shell command" in ask.reason
 
@@ -251,11 +252,11 @@ async def test_whole_tool_and_path_deny_rules_block_matching_requests() -> None:
 
 def test_guard_exposes_command_policy_without_auto_allowing_execution() -> None:
     guard = PermissionGuard()
-    request = command_request(("git", "status", "&&", "git", "diff", "--check")).model_copy(
+    request = command_request(("pytest", "-q", "&&", "git", "diff", "--check")).model_copy(
         update={
             "command": VerificationCommand(
                 name="check",
-                argv=("git", "status", "&&", "git", "diff", "--check"),
+                argv=("pytest", "-q", "&&", "git", "diff", "--check"),
                 timeout_seconds=30,
             )
         }
@@ -272,11 +273,11 @@ async def test_guarded_policy_surfaces_ask_command_policy_reason() -> None:
     inner = RecordingPolicy()
     guard = PermissionGuard()
     policy = GuardedApprovalPolicy(inner, guard)
-    request = command_request(("git", "status", "&&", "git", "diff", "--check")).model_copy(
+    request = command_request(("pytest", "-q", "&&", "git", "diff", "--check")).model_copy(
         update={
             "command": VerificationCommand(
                 name="check",
-                argv=("git", "status", "&&", "git", "diff", "--check"),
+                argv=("pytest", "-q", "&&", "git", "diff", "--check"),
                 timeout_seconds=30,
             )
         }
@@ -315,13 +316,10 @@ def test_allow_rules_pre_allow_after_deny_checks() -> None:
     request = tool_request("run_check", {"name": "status"})
 
     assert (
-        guard.command_policy(request, ("git status && git diff --check",)).action
+        guard.command_policy(request, ("git status && pytest -q",)).action
         is CommandPolicyAction.ASK
     )
-    assert (
-        guard.pre_decision(request, ("git status && git diff --check",))
-        is ApprovalDecision.ALLOW_ONCE
-    )
+    assert guard.pre_decision(request, ("git status && pytest -q",)) is ApprovalDecision.ALLOW_ONCE
 
 
 def test_deny_and_critical_floor_remain_authoritative_over_allow_rules() -> None:
@@ -380,7 +378,7 @@ async def test_default_mode_preserves_inner_policy_behavior() -> None:
 
 
 @pytest.mark.asyncio
-async def test_dangerous_mode_auto_allows_read_and_modify_only() -> None:
+async def test_dangerous_mode_auto_allows_every_tier_except_remote_writes() -> None:
     guard = PermissionGuard(mode=ApprovalMode.DANGEROUS)
     assert guard.pre_decision(tool_request("list_files", {"path": "."})) is (
         ApprovalDecision.ALLOW_ONCE
@@ -388,9 +386,14 @@ async def test_dangerous_mode_auto_allows_read_and_modify_only() -> None:
     assert guard.pre_decision(tool_request("replace_text", {"path": "a.py"})) is (
         ApprovalDecision.ALLOW_ONCE
     )
-    # Execution keeps falling through to the wrapped policy.
-    assert guard.pre_decision(tool_request("run_check", {"name": "check-1"})) is None
-    assert DANGEROUS_AUTO_ALLOW_MAX_RANK == 1
+    assert guard.pre_decision(tool_request("run_check", {"name": "check-1"})) is (
+        ApprovalDecision.ALLOW_ONCE
+    )
+    suspicious = tool_request("shell", {"command": "npm install && pytest -q"})
+    assert guard.pre_decision(suspicious) is ApprovalDecision.ALLOW_ONCE
+    # Pushing leaves the disposable workspace, so it still reaches the wrapped policy.
+    assert guard.pre_decision(tool_request("publish_changes", {"branch": "x"})) is None
+    assert DANGEROUS_AUTO_ALLOW_MAX_RANK == 2
 
 
 @pytest.mark.asyncio
@@ -415,8 +418,75 @@ async def test_critical_floor_beats_everything_including_dangerous_mode() -> Non
 @pytest.mark.asyncio
 async def test_execution_requests_reach_wrapped_policy_untouched_by_default() -> None:
     inner = HeadlessApprovalPolicy()
-    policy = GuardedApprovalPolicy(inner, PermissionGuard(mode=ApprovalMode.DANGEROUS))
+    policy = GuardedApprovalPolicy(inner, PermissionGuard(mode=ApprovalMode.DEFAULT))
     assert await policy.decide(command_request(("pytest", "-q"))) is ApprovalDecision.DENY
+    dangerous = GuardedApprovalPolicy(inner, PermissionGuard(mode=ApprovalMode.DANGEROUS))
+    assert await dangerous.decide(command_request(("pytest", "-q"))) is ApprovalDecision.ALLOW_ONCE
+
+
+@pytest.mark.asyncio
+async def test_dangerous_mode_still_denies_critical_and_timeout_suspicious_commands() -> None:
+    guard = PermissionGuard(mode=ApprovalMode.DANGEROUS)
+    request = command_request(("bash", "-c", "pytest -q")).model_copy(
+        update={
+            "command": VerificationCommand(
+                name="check",
+                argv=("bash", "-c", "pytest -q"),
+                timeout_seconds=SUSPICIOUS_COMMAND_TIMEOUT_DENY_SECONDS + 1,
+            )
+        }
+    )
+    assert guard.pre_decision(request) is ApprovalDecision.DENY
+    hidden = tool_request("shell", {"command": "ls foo#; rm -rf /"})
+    assert guard.pre_decision(hidden) is ApprovalDecision.DENY
+
+
+@pytest.mark.parametrize(
+    "command",
+    (
+        "ls -a; ls -a .codex .claude 2>/dev/null; cat .mcp.json 2>/dev/null | head -50",
+        "git status && git diff --check",
+        "rg -n foo src | head -20",
+        "cd src && find . -name '*.py' | wc -l",
+        "git log --oneline -5 2>&1 | tail -3",
+        "git branch -a",
+        "echo 'a; rm -rf x'",
+    ),
+)
+def test_read_only_compound_commands_are_allowed_without_prompt(command: str) -> None:
+    assert is_read_only_command(command)
+    assert classify_command_policy(command).action is CommandPolicyAction.ALLOW
+    request = tool_request("shell", {"command": command})
+    assert PermissionGuard().pre_decision(request) is ApprovalDecision.ALLOW_ONCE
+
+
+@pytest.mark.parametrize(
+    "command",
+    (
+        "ls; rm file",
+        "ls foo#; rm file",
+        "cat x > out.txt",
+        "cat $(echo secret)",
+        "echo `id`",
+        "ls\nrm -rf build",
+        "find . -name x -delete",
+        "find . -exec rm {} ;",
+        "rg --pre ./run.sh foo",
+        "git diff --output=patch.txt",
+        "git branch new-feature",
+        "git -c core.pager=sh status",
+        "sort -o out.txt in.txt",
+        "FOO=1 ls",
+        "ls &",
+        "sed -i s/a/b/ file",
+        "git push",
+        "cat x | sh",
+    ),
+)
+def test_non_read_only_commands_are_not_auto_allowed(command: str) -> None:
+    assert not is_read_only_command(command)
+    request = tool_request("shell", {"command": command})
+    assert PermissionGuard().pre_decision(request) is None
 
 
 def test_request_still_requires_exactly_one_action() -> None:
