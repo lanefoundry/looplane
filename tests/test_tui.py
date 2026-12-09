@@ -4834,6 +4834,90 @@ async def test_provider_switch_defaults_to_preferred_model_not_first(
         assert app.config.model == "deepseek-chat"
 
 
+@pytest.mark.asyncio
+async def test_provider_command_same_provider_replaces_api_key(tmp_path: Path, monkeypatch) -> None:
+    """A present-but-invalid key must be replaceable via /provider <current>.
+
+    Regression: /provider <same> used to dead-end on "Provider unchanged" and the
+    missing-credential prompt never fires for a key that exists but no longer works.
+    """
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    from looplane.native_credentials import save_native_credential
+    from looplane.provider_verification import VerificationResult
+
+    save_native_credential("anthropic", {"api_key": "sk-invalid"})
+
+    async def fake_verify(provider, fields, **_kwargs):
+        assert fields == {"api_key": "sk-new-valid"}
+        return VerificationResult(ok=True, message="Connected to anthropic.")
+
+    monkeypatch.setattr("looplane.provider_verification.verify_native_credential", fake_verify)
+
+    app = looplaneApp(
+        repository=tmp_path,
+        config=CliConfig(
+            runtime="looplane-agent", provider="anthropic", model="claude-sonnet-test"
+        ),
+        runner_factory=lambda *_: (FakeRunner(), FakeModel()),
+        providers=(("anthropic", "Anthropic API"), ("groq", "Groq")),
+    )
+
+    async with app.run_test(size=(120, 30)) as pilot:
+        composer = app.query_one("#task", MessageComposer)
+        composer.load_text("/provider anthropic")
+        await pilot.press("enter")
+
+        await _wait_until(
+            lambda: isinstance(app.screen, OnboardingModal) and app.screen.credential_only
+        )
+        assert app.screen.query_one("#field-api_key").value == ""
+        app.screen.query_one("#field-api_key").value = "sk-new-valid"
+        await pilot.click("#save")
+
+        await _wait_until(
+            lambda: any(item.title == "API key replaced" for item in app.query(TimelineEntry))
+        )
+        assert app.config.provider == "anthropic"
+        assert app.config.model == "claude-sonnet-test"
+
+    from looplane.native_credentials import resolve_native_field
+
+    assert resolve_native_field("anthropic", "api_key") == "sk-new-valid"
+
+
+@pytest.mark.asyncio
+async def test_provider_command_same_provider_warns_when_env_var_shadows_key(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "env-held-key")
+    from looplane.native_credentials import save_native_credential
+
+    save_native_credential("anthropic", {"api_key": "sk-stored"})
+
+    app = looplaneApp(
+        repository=tmp_path,
+        config=CliConfig(
+            runtime="looplane-agent", provider="anthropic", model="claude-sonnet-test"
+        ),
+        runner_factory=lambda *_: (FakeRunner(), FakeModel()),
+        providers=(("anthropic", "Anthropic API"),),
+    )
+
+    async with app.run_test(size=(120, 30)) as pilot:
+        composer = app.query_one("#task", MessageComposer)
+        composer.load_text("/provider anthropic")
+        await pilot.press("enter")
+        await _wait_until(
+            lambda: isinstance(app.screen, OnboardingModal) and app.screen.credential_only
+        )
+        await _wait_until(
+            lambda: "takes precedence" in str(app.screen.query_one("#credential-result").content)
+        )
+        await pilot.press("escape")
+
+
 def test_openrouter_guardrail_error_gets_actionable_hint() -> None:
     from looplane.models import _apply_error_hint
 
