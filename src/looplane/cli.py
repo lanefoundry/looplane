@@ -755,6 +755,61 @@ def _run_omp_backend(
     )
 
 
+@backend_app.command("openclaw")
+def _run_openclaw_backend(
+    prompt: Annotated[str | None, typer.Argument(help="Delegated coding task")] = None,
+    instruction: Annotated[
+        str | None, typer.Option("--task", "-t", help="Compatibility alias for PROMPT")
+    ] = None,
+    repository: Annotated[
+        Path | None, typer.Option("--cd", "-C", "--repo", exists=True, file_okay=False)
+    ] = None,
+    check: Annotated[
+        list[str] | None, typer.Option("--check", help="Exact final verification argv; repeatable")
+    ] = None,
+    allowed_path: Annotated[
+        list[str] | None, typer.Option("--allowed-path", help="Allowed path/glob; repeatable")
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option(
+            "--model",
+            "-m",
+            help="OpenClaw provider/model id override; OpenClaw owns its auth and default model.",
+        ),
+    ] = None,
+    run_root: Annotated[Path, typer.Option("--run-root")] = DEFAULT_RUN_ROOT,
+    task_id: Annotated[str, typer.Option("--task-id")] = "openclaw-task",
+    timeout_seconds: Annotated[
+        float, typer.Option("--timeout", min=1, help="Maximum delegated runtime in seconds.")
+    ] = 300.0,
+    allow_external_modify: Annotated[
+        bool, typer.Option("--allow-external-modify", help="Approve CLI edits in looplane's clone.")
+    ] = False,
+    unsafe_local_exec: Annotated[
+        bool, typer.Option("--unsafe-local-exec", help="Allow trusted repo checks to run on host.")
+    ] = False,
+) -> None:
+    """Delegate to the installed OpenClaw embedded agent in an isolated clone,
+    then audit it with looplane."""
+
+    from looplane.commands import external
+
+    return external._run_openclaw_backend(
+        prompt=prompt,
+        instruction=instruction,
+        repository=repository,
+        check=check,
+        allowed_path=allowed_path,
+        model=model,
+        run_root=run_root,
+        task_id=task_id,
+        timeout_seconds=timeout_seconds,
+        allow_external_modify=allow_external_modify,
+        unsafe_local_exec=unsafe_local_exec,
+    )
+
+
 @auth_app.command("login-codex")
 def login_codex(
     timeout_seconds: Annotated[

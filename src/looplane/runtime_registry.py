@@ -183,6 +183,29 @@ RUNTIME_REGISTRY: dict[str, RuntimeAdapter] = {
             }
         ),
     ),
+    "openclaw": RuntimeAdapter(
+        slug="openclaw",
+        label="OpenClaw · personal agent framework (embedded exec)",
+        kind=RuntimeKind.EXTERNAL,
+        executable="openclaw",
+        backend="looplane.openclaw_runner.OpenClawRunner",
+        model_options=(
+            ("Automatic · configured provider (recommended)", None),
+            ("Anthropic · Claude Opus", "anthropic/claude-opus-4-7"),
+            ("OpenAI · GPT-5.6", "openai/gpt-5.6"),
+            ("Google · Gemini 2.5 Pro", "google/gemini-2.5-pro"),
+            ("Ollama · local model", "ollama/llama3.1"),
+        ),
+        capabilities=frozenset(
+            {
+                RuntimeCapability.MODEL_SWITCHING,
+                RuntimeCapability.CANCELLATION,
+                RuntimeCapability.USAGE,
+                RuntimeCapability.MCP,
+                RuntimeCapability.DIFF_REPORTING,
+            }
+        ),
+    ),
     "looplane-agent": RuntimeAdapter(
         slug="looplane-agent",
         label="looplane · API key or local model",
