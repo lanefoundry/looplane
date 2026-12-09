@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import textwrap
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -306,10 +309,141 @@ def relevant_memory_files(
         if mem.project is None or mem.project == project_key
     ]
     if len(candidates) <= limit or not instruction:
-        return tuple(candidates[:limit])
-    tokens = _tokenize(instruction)
-    scored = sorted(candidates, key=lambda m: _relevance_score(m, tokens), reverse=True)
-    return tuple(scored[:limit])
+        selected = tuple(candidates[:limit])
+    else:
+        tokens = _tokenize(instruction)
+        scored = sorted(candidates, key=lambda m: _relevance_score(m, tokens), reverse=True)
+        selected = tuple(scored[:limit])
+    _record_recalls(memory_dir, [mem.slug for mem in selected])
+    return selected
+
+
+USAGE_FILE = ".usage.json"
+
+
+def _usage_path(memory_dir: Path | None) -> Path:
+    return (memory_dir or default_memory_dir()) / USAGE_FILE
+
+
+def _load_usage(memory_dir: Path | None) -> dict[str, dict[str, object]]:
+    try:
+        value = json.loads(_usage_path(memory_dir).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    return {str(key): dict(entry) for key, entry in value.items() if isinstance(entry, dict)}
+
+
+def _write_usage(memory_dir: Path | None, usage: dict[str, dict[str, object]]) -> None:
+    path = _usage_path(memory_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.write_text(json.dumps(usage), encoding="utf-8")
+    temporary.replace(path)
+
+
+def _record_recalls(memory_dir: Path | None, slugs: Sequence[str]) -> None:
+    """Best-effort recall accounting; recall must never fail because of tracking."""
+
+    if not slugs:
+        return
+    try:
+        usage = _load_usage(memory_dir)
+        stamp = datetime.now(UTC).isoformat()
+        for slug in slugs:
+            entry = dict(usage.get(slug) or {})
+            try:
+                entry["recalls"] = int(entry.get("recalls", 0)) + 1  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                entry["recalls"] = 1
+            entry["last_recalled_at"] = stamp
+            usage[slug] = entry
+        _write_usage(memory_dir, usage)
+    except (OSError, ValueError):
+        return
+
+
+@dataclass(frozen=True)
+class MemoryDreamReport:
+    """Outcome of a deterministic memory-consolidation pass."""
+
+    archived: tuple[str, ...] = ()
+    duplicates_archived: tuple[str, ...] = ()
+    kept: int = 0
+    total: int = 0
+
+
+def run_memory_dream(
+    *,
+    memory_dir: Path | None = None,
+    now: datetime | None = None,
+    dry_run: bool = False,
+    archive_after_days: int = 90,
+) -> MemoryDreamReport:
+    """Consolidate memory files: archive duplicates and long-unused stale entries.
+
+    Deterministic counterpart to mature harnesses' background "dream"
+    consolidation: identical bodies keep only the newest copy, and memories
+    older than ``archive_after_days`` that were never recalled (per the usage
+    sidecar) move to ``.archive/`` — the loader only globs top-level ``*.md``,
+    so archived files stop loading but stay recoverable. User preferences are
+    never stale-archived. Nothing is deleted.
+    """
+
+    directory = memory_dir or default_memory_dir()
+    if not directory.is_dir():
+        return MemoryDreamReport()
+    moment = now or datetime.now(UTC)
+    files = load_memory_files(directory, max_files=1000)
+    paths = {path.stem: path for path in directory.glob("*.md")}
+    usage = _load_usage(directory)
+    archived: list[str] = []
+    duplicates: list[str] = []
+    kept = 0
+    seen_hashes: set[str] = set()
+    archive_dir = directory / ".archive"
+
+    def _archive(slug: str) -> None:
+        source = paths.get(slug)
+        if source is None:
+            return
+        if not dry_run:
+            archive_dir.mkdir(exist_ok=True)
+            destination = archive_dir / source.name
+            counter = 1
+            while destination.exists():
+                destination = archive_dir / f"{source.stem}.{counter}.md"
+                counter += 1
+            source.replace(destination)
+        usage.pop(slug, None)
+
+    for mem in files:
+        digest = hashlib.sha256(mem.body.strip().encode("utf-8")).hexdigest()
+        age_days = (moment.timestamp() - mem.created_at.timestamp()) / 86400
+        recalls = usage.get(mem.slug, {}).get("recalls", 0)
+        try:
+            recalls = int(recalls)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            recalls = 0
+        if digest in seen_hashes:
+            duplicates.append(mem.slug)
+            _archive(mem.slug)
+            continue
+        if age_days > archive_after_days and recalls == 0 and mem.type != "user_preference":
+            archived.append(mem.slug)
+            _archive(mem.slug)
+            continue
+        seen_hashes.add(digest)
+        kept += 1
+    if not dry_run and (archived or duplicates):
+        _write_usage(directory, usage)
+    return MemoryDreamReport(
+        archived=tuple(archived),
+        duplicates_archived=tuple(duplicates),
+        kept=kept,
+        total=len(files),
+    )
 
 
 def render_known_context(
