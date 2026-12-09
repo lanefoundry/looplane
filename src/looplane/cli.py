@@ -384,8 +384,9 @@ def chat(
         typer.Option(
             "--dangerous",
             help=(
-                "Auto-approve read/modify actions without prompting (EXTREMELY "
-                "DANGEROUS). Forbidden-operation rules still apply."
+                "Auto-approve file changes and shell commands without prompting "
+                "(EXTREMELY DANGEROUS). Forbidden-operation rules and the critical "
+                "command floor still apply; publish_changes still asks."
             ),
         ),
     ] = False,

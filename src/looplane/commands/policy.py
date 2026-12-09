@@ -20,7 +20,8 @@ from looplane.commands.ports import CommandServices
 
 def _dangerous_acceptance_path() -> Path:
     state_root = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
-    return state_root / "looplane" / "dangerous-mode-accepted"
+    # v2: dangerous mode widened to shell execution, so earlier acceptances re-confirm.
+    return state_root / "looplane" / "dangerous-mode-accepted-v2"
 
 
 def _enter_dangerous_mode(dangerous: bool, *, services: CommandServices):
@@ -43,8 +44,9 @@ def _enter_dangerous_mode(dangerous: bool, *, services: CommandServices):
         raise typer.BadParameter(str(exc)) from exc
     if outcome == "prompt":
         typer.confirm(
-            "You are enabling --dangerous: read/modify actions run without approval "
-            "prompts. Forbidden-operation rules still apply. Continue?",
+            "You are enabling --dangerous: file changes and shell commands run without "
+            "approval prompts (publish_changes still asks). Forbidden-operation rules "
+            "and the critical command floor still apply. Continue?",
             default=False,
             abort=True,
         )

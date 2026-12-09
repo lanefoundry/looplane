@@ -356,14 +356,16 @@ CLI runtimes.
 
 `--edit-real-repo` (native `looplane-agent` runtime only) is an explicit opt-in that turns off the disposable clone and lets the agent edit this repository's real working tree directly, so changes are visible in `git status`/`git diff` immediately instead of requiring a manual `git apply` of the run's `changes.patch` artifact afterward. Approvals still show a diff before every file change; a pre-existing dirty repository is left alone (its files are excluded from the reported patch and never checked against the allowed-path policy) and a warning is injected into the model's context. Combining `--edit-real-repo` with `--dangerous` requires one extra one-time interactive acknowledgment (or `LOOPLANE_ACCEPT_DANGEROUS_MODE=1`), separate from `--dangerous`'s own acknowledgment. External runtimes (Claude Code, Codex CLI, OpenCode, Pi, OMP) and the Cloudflare remote sandbox are unaffected; they keep the disposable-clone/patch-audit boundary described above regardless of this flag.
 
-`--dangerous` auto-approves read and modify tool calls without prompting — the equivalent of Claude Code's `--dangerously-skip-permissions`. The first invocation requires an interactive confirmation dialog; acceptance is recorded to `~/.local/state/looplane/dangerous-mode-accepted` and not asked again. Non-interactive environments can set `LOOPLANE_ACCEPT_DANGEROUS_MODE=1` to skip the dialog. Guardrails that remain active under `--dangerous`:
+`--dangerous` auto-approves read, modify, and execute tool calls (file edits, shell commands, MCP tools) without prompting — the equivalent of Claude Code's `--dangerously-skip-permissions`. The first invocation requires an interactive confirmation dialog; acceptance is recorded to `~/.local/state/looplane/dangerous-mode-accepted-v2` and not asked again. Non-interactive environments can set `LOOPLANE_ACCEPT_DANGEROUS_MODE=1` to skip the dialog. Guardrails that remain active under `--dangerous`:
 
-- **Deny rules are authoritative.** `--deny-tool` rules (e.g. `--deny-tool 'shell(rm *)'`) and forbidden-operation patterns are evaluated before the auto-approve branch and cannot be overridden.
-- **EXECUTE-tier tools still require approval.** Only READ and MODIFY tiers are auto-approved; EXECUTE-tier calls are always prompted.
+- **Deny rules are authoritative.** `--deny-tool` rules (e.g. `--deny-tool 'shell(rm *)'`), the critical command floor (`rm -rf /`, `curl … | sh`, …), and timeout-denied suspicious commands are evaluated before the auto-approve branch and cannot be overridden.
+- **Remote writes still ask.** `publish_changes` pushes outside the disposable workspace, so it is always prompted.
 - **Root/sudo is refused.** `--dangerous` exits immediately when run as root unless inside a sandbox (`LOOPLANE_SANDBOX=1`).
 
+Independently of `--dangerous`, shell commands made only of known read-only programs (`ls`, `cat`, `head`, `rg`, `git status/log/diff`, …) run without a prompt even when chained with `;`, `&&`, or `|`.
+
 ```bash
-# Auto-approve read/modify actions
+# Auto-approve edits and shell commands
 looplane chat --dangerous "refactor the auth module"
 
 # Combine with direct repo editing (extra one-time confirmation required)

@@ -3,9 +3,10 @@
 The evaluation order mirrors the cross-project consensus documented in
 ``.research/dangerous-mode-and-deny.md``: the critical command floor and
 explicit deny rules are authoritative and always win, even when dangerous
-mode would auto-approve the request. Dangerous mode itself only widens the
-auto-approval ceiling (read + modify); execution still falls through to the
-wrapped policy so host command execution keeps its own gate.
+mode would auto-approve the request. Dangerous mode then auto-approves every
+effect tier, matching ``--dangerously-skip-permissions`` style bypass modes in
+other agents, except for tools that write outside the workspace (see
+``DANGEROUS_STILL_ASK_TOOLS``).
 """
 
 from __future__ import annotations
@@ -43,8 +44,10 @@ class DangerousModeError(ValueError):
     """Raised when entering dangerous mode is refused or needs confirmation."""
 
 
-# Dangerous mode auto-approves up to this tier; EXECUTE is deliberately excluded.
-DANGEROUS_AUTO_ALLOW_MAX_RANK = _TIER_RANK[ToolEffect.MODIFY]
+# Dangerous mode auto-approves up to this tier (everything, once the deny floor passed).
+DANGEROUS_AUTO_ALLOW_MAX_RANK = _TIER_RANK[ToolEffect.EXECUTE]
+# Remote writes leave the disposable workspace, so they keep a human prompt.
+DANGEROUS_STILL_ASK_TOOLS = frozenset({"publish_changes"})
 
 _COMPOUND_SPLIT = re.compile(r"(?:\|\||&&|[;|])")
 _COMPOUND_OPERATORS = frozenset({"&&", "||", ";", "|"})
@@ -83,6 +86,7 @@ def _split_command_line(command: str) -> tuple[tuple[str, str | None], ...]:
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
         lexer.whitespace_split = True
+        lexer.commenters = ""
         tokens = tuple(lexer)
     except ValueError:
         return tuple(
@@ -160,6 +164,175 @@ SUSPICIOUS_COMMAND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
 )
 
 
+_READ_ONLY_PROGRAMS = frozenset(
+    {
+        "basename",
+        "cat",
+        "cd",
+        "cmp",
+        "cut",
+        "df",
+        "diff",
+        "dirname",
+        "du",
+        "echo",
+        "egrep",
+        "false",
+        "fgrep",
+        "file",
+        "grep",
+        "head",
+        "jq",
+        "ls",
+        "nl",
+        "pwd",
+        "readlink",
+        "realpath",
+        "stat",
+        "tail",
+        "tr",
+        "true",
+        "uname",
+        "wc",
+        "which",
+        "whoami",
+    }
+)
+_READ_ONLY_GIT_SUBCOMMANDS = frozenset(
+    {
+        "blame",
+        "cat-file",
+        "describe",
+        "diff",
+        "grep",
+        "log",
+        "ls-files",
+        "ls-tree",
+        "rev-parse",
+        "shortlog",
+        "show",
+        "status",
+    }
+)
+_READ_ONLY_GIT_BRANCH_FLAGS = frozenset(
+    {"-a", "-r", "-v", "-vv", "-l", "--all", "--remotes", "--list", "--verbose", "--show-current"}
+)
+_GIT_WRITE_FLAGS = (
+    "--output",
+    "--ext-diff",
+    "--textconv",
+    "--filters",
+    "--open-files-in-pager",
+    "-O",
+)
+_FIND_WRITE_FLAGS = frozenset(
+    {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls", "-fprint", "-fprint0", "-fprintf"}
+)
+_RG_EXEC_FLAGS = ("--pre", "--hostname-bin", "--search-zip", "-z")
+_DEV_NULL_REDIRECT = re.compile(r"^[12]?>{1,2}/dev/null$")
+_REDIRECT_OPERATOR = re.compile(r"^[12]?>{1,2}$")
+# Substitution, process substitution, and raw newlines all run code the token
+# splitter cannot see, so their presence anywhere disqualifies a command.
+_UNSAFE_SHELL_TEXT = ("$(", "`", "<(", ">(", "\n", "\r")
+
+
+def _short_flag_cluster_has(token: str, letter: str) -> bool:
+    return token.startswith("-") and not token.startswith("--") and letter in token[1:]
+
+
+def _strip_null_redirects(tokens: Sequence[str]) -> list[str] | None:
+    """Drop ``2>/dev/null`` / ``2>&1`` style redirects; None for any other redirect."""
+
+    kept: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if _DEV_NULL_REDIRECT.match(token):
+            index += 1
+            continue
+        if _REDIRECT_OPERATOR.match(token):
+            following = list(tokens[index + 1 : index + 3])
+            if following[:1] == ["/dev/null"]:
+                index += 2
+                continue
+            if following in (["&", "1"], ["&", "2"]):
+                index += 3
+                continue
+            return None
+        if ">" in token or "<" in token or token == "&":
+            return None
+        kept.append(token)
+        index += 1
+    return kept
+
+
+def _read_only_segment(tokens: Sequence[str]) -> bool:
+    if not tokens or "=" in tokens[0]:
+        return False
+    program, args = tokens[0], list(tokens[1:])
+    if program in _READ_ONLY_PROGRAMS:
+        return True
+    if program == "find":
+        return not any(arg in _FIND_WRITE_FLAGS for arg in args)
+    if program == "rg":
+        return not any(arg.startswith(_RG_EXEC_FLAGS) for arg in args)
+    if program in {"sort", "tree"}:
+        return not any(
+            _short_flag_cluster_has(arg, "o") or arg.startswith("--output") for arg in args
+        )
+    if program == "date":
+        return not any(_short_flag_cluster_has(arg, "s") or arg.startswith("--set") for arg in args)
+    if program == "git":
+        if args[:1] == ["--no-pager"]:
+            args = args[1:]
+        if not args or any(arg.startswith(_GIT_WRITE_FLAGS) for arg in args):
+            return False
+        subcommand, rest = args[0], args[1:]
+        if subcommand in _READ_ONLY_GIT_SUBCOMMANDS:
+            return True
+        if subcommand == "branch":
+            return all(arg in _READ_ONLY_GIT_BRANCH_FLAGS for arg in rest)
+        if subcommand == "remote":
+            return all(arg in {"-v", "--verbose", "show", "get-url"} for arg in rest[:1])
+        if subcommand in {"tag", "stash"}:
+            return rest[:1] in ([], ["-l"], ["--list"], ["list"])
+    return False
+
+
+def is_read_only_command(command: str) -> bool:
+    """Whether every segment of a shell command line only reads state.
+
+    Conservative allowlist in the spirit of Codex's known-safe commands: a
+    compound of read-only segments (``ls; cat x | head``) is as safe as each
+    segment alone, so it should not be flagged merely for its operators.
+    Anything unparseable or outside the allowlist is treated as not read-only.
+    """
+
+    if not command.strip() or any(marker in command for marker in _UNSAFE_SHELL_TEXT):
+        return False
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = True
+        # shlex would drop ``foo#; rm x`` as a comment while sh runs ``rm x``.
+        lexer.commenters = ""
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    segments: list[list[str]] = [[]]
+    for token in tokens:
+        if token in _COMPOUND_OPERATORS:
+            segments.append([])
+        elif token != "&" and set(token) <= {";", "&", "|"}:
+            return False
+        else:
+            segments[-1].append(token)
+    for segment in segments:
+        cleaned = _strip_null_redirects(segment)
+        if cleaned is None or not _read_only_segment(cleaned):
+            return False
+    return True
+
+
 def classify_command_policy(
     command: str,
     *,
@@ -186,6 +359,9 @@ def classify_command_policy(
             f"critical command floor: {violation}",
             command,
         )
+
+    if is_read_only_command(command):
+        return CommandPolicyResult(CommandPolicyAction.ALLOW, "read-only command", command)
 
     suspicious_reasons: list[str] = []
     if len(segments) > 1:
@@ -456,12 +632,24 @@ class PermissionGuard:
         for rule in self.allow_rules:
             if rule.matches(tool_name, resolved):
                 return ApprovalDecision.ALLOW_ONCE
+        if self._is_read_only_shell(request):
+            return ApprovalDecision.ALLOW_ONCE
         if (
             self.mode is ApprovalMode.DANGEROUS
             and _TIER_RANK[request.effect] <= DANGEROUS_AUTO_ALLOW_MAX_RANK
+            and tool_name not in DANGEROUS_STILL_ASK_TOOLS
         ):
             return ApprovalDecision.ALLOW_ONCE
         return None
+
+    @staticmethod
+    def _is_read_only_shell(request: ApprovalRequest) -> bool:
+        if request.effect is not ToolEffect.EXECUTE or request.tool_call is None:
+            return False
+        if request.tool_call.name != "shell":
+            return False
+        command = request.tool_call.arguments.get("command")
+        return isinstance(command, str) and is_read_only_command(command)
 
 
 class GuardedApprovalPolicy:

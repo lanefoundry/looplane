@@ -138,7 +138,7 @@ async def test_execute_approval_audit_includes_suspicious_policy_reason(
     approval_policy = RecordingApprovalPolicy()
     command = VerificationCommand(
         name="diff",
-        argv=("git", "status", "&&", "git", "diff", "--check"),
+        argv=("pytest", "-q", "&&", "git", "diff", "--check"),
         timeout_seconds=30,
     )
     task = TaskContract(
@@ -161,7 +161,7 @@ async def test_execute_approval_audit_includes_suspicious_policy_reason(
         action_id="verification:diff",
         effect=ToolEffect.EXECUTE,
         reason=ApprovalReason.FINAL_VERIFICATION,
-        preview="$ git status && git diff --check",
+        preview="$ pytest -q && git diff --check",
         command=command,
     )
 
