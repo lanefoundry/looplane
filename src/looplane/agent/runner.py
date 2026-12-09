@@ -73,6 +73,7 @@ from looplane.context_providers import (
 )
 from looplane.contracts import (
     ConversationItem,
+    InjectedContext,
     Message,
     ModelTurn,
     RunResult,
@@ -96,6 +97,7 @@ from looplane.permissions import PermissionGuard
 from looplane.policy import SafePathPolicy
 from looplane.prompts import (
     CODING_AGENT_PROMPT_VERSION,
+    prune_tool_result_items,
 )
 from looplane.session import (
     ApprovalAuditRecord,
@@ -499,7 +501,16 @@ class AgentRunner:
             decision=decision.decision if decision is not None else None,
             reason=decision.reason if decision is not None else "",
             hook=decision.hook if decision is not None else "",
+            has_additional_context=bool(decision and decision.additional_context),
+            has_updated_output=bool(decision and decision.updated_output),
         )
+        if decision is not None and decision.additional_context:
+            self._state.messages.append(
+                InjectedContext(
+                    source=f"hook:{event.value}",
+                    content=decision.additional_context,
+                )
+            )
         return decision
 
     async def _save_manifest(self) -> None:
@@ -990,13 +1001,41 @@ class AgentRunner:
                 hook=pre_decision.hook,
             )
             return
-        summary = context.history_summary(self.task, self._state.messages, plan)
+        # Tier 1: stub oversized old tool results before summarizing (no LLM cost).
+        pruned_items, pruned_count = prune_tool_result_items(
+            self._state.messages[plan.start : plan.end]
+        )
+        if pruned_count:
+            self._state.messages = [
+                *self._state.messages[: plan.start],
+                *pruned_items,
+                *self._state.messages[plan.end :],
+            ]
+            await self._event("context_pressure.tool_results_pruned", pruned_count=pruned_count)
+        previous_summary = next(
+            (
+                item.content
+                for item in reversed(self._state.messages)
+                if isinstance(item, InjectedContext)
+                and item.source == "history_summary_fallback"
+                and item.content
+            ),
+            None,
+        )
+        summary = context.history_summary(
+            self.task,
+            self._state.messages,
+            plan,
+            previous_summary=previous_summary,
+            touched_files=self._recent_important_paths(),
+        )
         self._state.messages = [
             *self._state.messages[: plan.start],
             summary,
             *self._state.messages[plan.end :],
         ]
         self._context_state.history_summary_fallback_applied = True
+        self._context_state.history_summary_fallback_at = len(self._state.messages)
         if summary.content:
             await asyncio.to_thread(
                 memory_extraction.persist_compaction_summary,
@@ -1009,6 +1048,8 @@ class AgentRunner:
             source_start_index=plan.start,
             source_end_index=plan.end,
             retained_messages=len(self._state.messages),
+            pruned_tool_results=pruned_count,
+            iterative=previous_summary is not None,
         )
         await self._run_hook(
             HookEventName.POST_COMPACT,

@@ -319,3 +319,148 @@ class TestSessionExtraction:
             memory_dir=tmp_path / "memory",
         )
         assert mem is None
+
+
+def _write_backdated_memory(
+    mem_dir: Path,
+    *,
+    slug: str,
+    memory_type: str,
+    body: str,
+    days_ago: int,
+    repo: Path,
+) -> Path:
+    import os
+    import time
+
+    mem = save_memory_file(
+        memory_type=memory_type,  # type: ignore[arg-type]
+        description=f"Fact {slug}",
+        body=body,
+        slug=slug,
+        project=repo,
+        memory_dir=mem_dir,
+    )
+    path = mem_dir / f"{slug}.md"
+    stamp = time.time() - days_ago * 86400
+    os.utime(path, (stamp, stamp))
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    lines = [
+        f"created_at: {mem.created_at.isoformat()}" if line.startswith("created_at:") else line
+        for line in lines
+    ]
+    # created_at derives from frontmatter when present; rewrite it to the old date.
+    from datetime import UTC, datetime
+
+    old_iso = datetime.fromtimestamp(stamp, tz=UTC).isoformat()
+    lines = [f"created_at: {old_iso}" if line.startswith("created_at:") else line for line in lines]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+class TestMemoryDream:
+    def test_relevant_files_record_recall_usage(self, tmp_path: Path) -> None:
+        import json
+
+        repo = tmp_path / "repo"
+        mem_dir = tmp_path / "memory"
+        save_memory_file(
+            memory_type="project_fact",
+            description="Uses pytest",
+            body="pytest -x -q",
+            slug="testing",
+            project=repo,
+            memory_dir=mem_dir,
+        )
+
+        relevant_memory_files(project=repo, memory_dir=mem_dir)
+        usage = json.loads((mem_dir / ".usage.json").read_text(encoding="utf-8"))
+        assert usage["testing"]["recalls"] == 1
+
+        relevant_memory_files(project=repo, memory_dir=mem_dir)
+        usage = json.loads((mem_dir / ".usage.json").read_text(encoding="utf-8"))
+        assert usage["testing"]["recalls"] == 2
+
+    def test_dream_archives_stale_unrecalled_and_duplicates(self, tmp_path: Path) -> None:
+        from looplane.memory import run_memory_dream
+
+        repo = tmp_path / "repo"
+        mem_dir = tmp_path / "memory"
+        _write_backdated_memory(
+            mem_dir,
+            slug="stale",
+            memory_type="project_fact",
+            body="old fact",
+            days_ago=120,
+            repo=repo,
+        )
+        _write_backdated_memory(
+            mem_dir,
+            slug="recalled",
+            memory_type="project_fact",
+            body="used fact",
+            days_ago=120,
+            repo=repo,
+        )
+        _write_backdated_memory(
+            mem_dir,
+            slug="pref",
+            memory_type="user_preference",
+            body="likes concise output",
+            days_ago=120,
+            repo=repo,
+        )
+        _write_backdated_memory(
+            mem_dir,
+            slug="dup-new",
+            memory_type="project_fact",
+            body="same body",
+            days_ago=1,
+            repo=repo,
+        )
+        _write_backdated_memory(
+            mem_dir,
+            slug="dup-old",
+            memory_type="project_fact",
+            body="same body",
+            days_ago=1,
+            repo=repo,
+        )
+        # dup-old must sort older in load order (mtime desc): backdate its mtime more.
+        import os
+        import time
+
+        old_stamp = time.time() - 2 * 86400
+        os.utime(mem_dir / "dup-old.md", (old_stamp, old_stamp))
+        # Mark "recalled" as recalled once via the sidecar.
+        (mem_dir / ".usage.json").write_text(
+            '{"recalled": {"recalls": 3, "last_recalled_at": "2026-01-01T00:00:00+00:00"}}',
+            encoding="utf-8",
+        )
+
+        report = run_memory_dream(memory_dir=mem_dir)
+
+        assert report.archived == ("stale",)
+        assert report.duplicates_archived == ("dup-old",)
+        assert (mem_dir / ".archive" / "stale.md").exists()
+        assert (mem_dir / ".archive" / "dup-old.md").exists()
+        assert (mem_dir / "recalled.md").exists()
+        assert (mem_dir / "pref.md").exists()
+        assert (mem_dir / "dup-new.md").exists()
+        assert {m.slug for m in load_memory_files(mem_dir)} == {"recalled", "pref", "dup-new"}
+
+    def test_dream_dry_run_moves_nothing(self, tmp_path: Path) -> None:
+        from looplane.memory import run_memory_dream
+
+        repo = tmp_path / "repo"
+        mem_dir = tmp_path / "memory"
+        path = _write_backdated_memory(
+            mem_dir, slug="stale", memory_type="project_fact", body="old", days_ago=120, repo=repo
+        )
+
+        report = run_memory_dream(memory_dir=mem_dir, dry_run=True)
+
+        assert report.archived == ("stale",)
+        assert path.exists()
+        assert not (mem_dir / ".archive").exists()

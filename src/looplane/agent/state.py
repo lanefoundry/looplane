@@ -53,6 +53,9 @@ class ContextState:
 
     context_pressure_reminder_sent: bool = False
     history_summary_fallback_applied: bool = False
+    # Message count at last fallback application; drives iterative re-compaction
+    # (allowed again after enough new items accumulate). None when unknown.
+    history_summary_fallback_at: int | None = None
     workspace_context_reminder_sent: bool = False
     last_ide_diagnostics_fingerprint: str | None = None
     last_ide_open_files_fingerprint: str | None = None
@@ -75,6 +78,14 @@ class ContextState:
         self.history_summary_fallback_applied = contains(
             "history_summary_fallback", CONTEXT_SUMMARY_FALLBACK_VERSION
         )
+        self.history_summary_fallback_at = None
+        for index in range(len(messages) - 1, -1, -1):
+            item = messages[index]
+            if isinstance(item, InjectedContext) and item.source == "history_summary_fallback":
+                # Approximation: position of the latest summary item. The runner
+                # sets the exact post-splice count when applying live.
+                self.history_summary_fallback_at = index + 1
+                break
         self.workspace_context_reminder_sent = contains(
             "workspace_context_reminder", WORKSPACE_CONTEXT_REMINDER_VERSION
         )

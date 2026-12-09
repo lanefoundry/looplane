@@ -101,6 +101,9 @@ backend_app = typer.Typer(help="Run a clearly separated external agent backend."
 policy_app = typer.Typer(help="Inspect effective permission policy.")
 plugin_app = typer.Typer(help="Install and inspect repository-local plugin packages.")
 mcp_app = typer.Typer(help="Manage native MCP servers (.mcp.json / user mcp.json).")
+skills_app = typer.Typer(help="Inspect and maintain repository-local skills.")
+memory_app = typer.Typer(help="Maintain the cross-session memory store.")
+cron_app = typer.Typer(help="Schedule recurring headless looplane runs.")
 cloudflare_app = typer.Typer(help="Operate the Cloudflare-hosted control plane.")
 cloudflare_providers_app = typer.Typer(help="Batch-configure hosted model providers.")
 app.add_typer(auth_app, name="auth")
@@ -108,6 +111,9 @@ app.add_typer(backend_app, name="backend")
 app.add_typer(policy_app, name="policy")
 app.add_typer(plugin_app, name="plugin")
 app.add_typer(mcp_app, name="mcp")
+app.add_typer(skills_app, name="skills")
+app.add_typer(memory_app, name="memory")
+app.add_typer(cron_app, name="cron")
 cloudflare_app.add_typer(cloudflare_providers_app, name="providers")
 app.add_typer(cloudflare_app, name="cloudflare")
 
@@ -990,6 +996,116 @@ def mcp_add(
         header_items=header or [],
         bearer_token_env_var=bearer_token_env_var,
     )
+
+
+@cron_app.command("add")
+def cron_add(
+    name: Annotated[str, typer.Argument(help="Job name (letters, digits, _ . and -)")],
+    prompt: Annotated[str, typer.Option("--prompt", "-t", help="Headless task instruction")],
+    every: Annotated[str | None, typer.Option("--every", help="Interval like 30m, 2h, 1d")] = None,
+    cron_expr: Annotated[str | None, typer.Option("--cron", help="5-field cron expression")] = None,
+    at: Annotated[str | None, typer.Option("--at", help="One-shot ISO datetime")] = None,
+    repository: Annotated[
+        Path | None, typer.Option("--repo", "--cd", "-C", exists=True, file_okay=False)
+    ] = None,
+    check: Annotated[
+        list[str] | None,
+        typer.Option("--check", help="Exact verification command (shell-split); repeatable"),
+    ] = None,
+    provider: Annotated[
+        str | None, typer.Option("--provider", help="Native provider override")
+    ] = None,
+    model: Annotated[str | None, typer.Option("--model", "-m", help="Model override")] = None,
+    catch_up: Annotated[
+        str, typer.Option("--catch-up", help="Missed-slot policy: once (collapse) or skip")
+    ] = "once",
+    grace_minutes: Annotated[int, typer.Option("--grace-minutes", min=0)] = 120,
+    timeout_seconds: Annotated[float, typer.Option("--timeout", min=1)] = 1800.0,
+) -> None:
+    "Add a scheduled headless job executed via `looplane exec`."
+    from looplane.commands import cron
+
+    return cron.cron_add(
+        name,
+        every=every,
+        cron_expr=cron_expr,
+        at_iso=at,
+        prompt=prompt,
+        repository=repository or Path.cwd(),
+        checks=check or [],
+        provider=provider,
+        model=model,
+        catch_up=catch_up,
+        grace_minutes=grace_minutes,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+@cron_app.command("list")
+def cron_list() -> None:
+    "List scheduled jobs with next/last run state."
+    from looplane.commands import cron
+
+    return cron.cron_list()
+
+
+@cron_app.command("remove")
+def cron_remove(
+    identifier: Annotated[str, typer.Argument(help="Job name or id")],
+) -> None:
+    "Remove a scheduled job by name or id."
+    from looplane.commands import cron
+
+    return cron.cron_remove(identifier)
+
+
+@cron_app.command("run-due")
+def cron_run_due() -> None:
+    "Run one scheduler tick: execute every due job once."
+    from looplane.commands import cron
+
+    return cron.cron_run_due()
+
+
+@cron_app.command("serve")
+def cron_serve(
+    interval_seconds: Annotated[
+        int, typer.Option("--interval", min=1, help="Tick interval in seconds.")
+    ] = 30,
+) -> None:
+    "Foreground scheduler loop (Ctrl+C to stop)."
+    from looplane.commands import cron
+
+    return cron.cron_serve(interval_seconds=interval_seconds)
+
+
+@memory_app.command("dream")
+def memory_dream(
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Report what would be archived without moving files."),
+    ] = False,
+) -> None:
+    "Consolidate memories: archive duplicate bodies and long-unused stale entries."
+    from looplane.commands import memory
+
+    return memory.memory_dream(dry_run=dry_run)
+
+
+@skills_app.command("curate")
+def skills_curate(
+    repository: Annotated[
+        Path | None,
+        typer.Option("--repo", "--cd", "-C", exists=True, file_okay=False),
+    ] = None,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Report what would be archived without moving files.")
+    ] = False,
+) -> None:
+    "Archive long-unused project skills (stale by mtime; pinned skills exempt)."
+    from looplane.commands import skills
+
+    return skills.skills_curate(repository=repository or Path.cwd(), dry_run=dry_run)
 
 
 @mcp_app.command("list")

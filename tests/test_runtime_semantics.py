@@ -203,6 +203,28 @@ def test_history_summary_fallback_policy_requires_pressure_and_old_history() -> 
         )
         is False
     )
+    # Iterative re-compaction: too soon after the last application blocks, but
+    # the fallback may fire again once enough new items accumulate.
+    assert (
+        should_apply_history_summary_fallback(
+            total_tokens=85,
+            max_total_tokens=100,
+            message_count=8,
+            already_applied=True,
+            turns_since_applied=3,
+        )
+        is False
+    )
+    assert (
+        should_apply_history_summary_fallback(
+            total_tokens=85,
+            max_total_tokens=100,
+            message_count=20,
+            already_applied=True,
+            turns_since_applied=8,
+        )
+        is True
+    )
 
 
 def test_history_summary_fallback_span_keeps_seed_and_recent_tail() -> None:

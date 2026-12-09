@@ -249,7 +249,7 @@ async def execute_prepared_tool_call(
         preview=bounded_text(observation.content, 2_000),
         **verification_data,
     )
-    await hook(
+    post_decision = await hook(
         HookEventName.POST_TOOL_USE,
         {
             "tool_call": call.model_dump(mode="json"),
@@ -257,6 +257,11 @@ async def execute_prepared_tool_call(
             "effect": effect.value,
         },
     )
+    updated_output = getattr(post_decision, "updated_output", None)
+    if isinstance(updated_output, str) and updated_output:
+        observation = observation.model_copy(
+            update={"content": bounded_text(updated_output, 200_000)}
+        )
     return observation
 
 

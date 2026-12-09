@@ -4,10 +4,12 @@ import pytest
 
 from looplane.skills import (
     SkillError,
+    curate_project_skills,
     load_project_skills,
     render_skill_context,
     render_skill_metadata,
     select_project_skills,
+    skill_unavailable_reason,
 )
 
 
@@ -166,3 +168,79 @@ def test_execute_invoke_skill_unknown_name(tmp_path) -> None:
 
     assert obs.ok is False
     assert "Unknown skill" in (obs.error or "")
+
+
+def _write_skill(tmp_path, filename: str, text: str):
+    skills = tmp_path / ".looplane" / "skills"
+    skills.mkdir(parents=True, exist_ok=True)
+    path = skills / filename
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_skill_requires_gating_marks_unavailable(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv("LOOPLANE_TEST_SKILL_TOKEN", raising=False)
+    _write_skill(
+        tmp_path,
+        "deploy.md",
+        "---\nname: deploy\nrequires_bins: definitely-missing-bin-xyz\n"
+        "requires_env: LOOPLANE_TEST_SKILL_TOKEN\n---\nDeploy.",
+    )
+    _write_skill(tmp_path, "plain.md", "---\nname: plain\n---\nPlain.")
+
+    loaded = load_project_skills(tmp_path)
+    by_name = {skill.name: skill for skill in loaded}
+
+    assert skill_unavailable_reason(by_name["deploy"]) is not None
+    assert "definitely-missing-bin-xyz" in (skill_unavailable_reason(by_name["deploy"]) or "")
+    assert skill_unavailable_reason(by_name["plain"]) is None
+    assert "unavailable" in render_skill_metadata(loaded)
+
+    with pytest.raises(SkillError, match="unavailable"):
+        select_project_skills(loaded, ("deploy",))
+    assert select_project_skills(loaded, ("plain",))[0].name == "plain"
+
+
+def test_execute_invoke_skill_rejects_unavailable(tmp_path, monkeypatch) -> None:
+    from looplane.agent.skill_dispatch import execute_invoke_skill
+    from looplane.contracts import ToolCall
+
+    monkeypatch.setenv("LOOPLANE_TEST_SKILL_TOKEN", "set")
+    _write_skill(
+        tmp_path,
+        "deploy.md",
+        "---\nname: deploy\nrequires_env: LOOPLANE_TEST_SKILL_TOKEN\n---\nDeploy.",
+    )
+    loaded = load_project_skills(tmp_path)
+    call = ToolCall(tool_call_id="tc1", name="invoke_skill", arguments={"name": "deploy"})
+
+    obs = execute_invoke_skill(call, loaded)
+
+    assert obs.ok is True
+    assert "Deploy." in obs.content
+
+
+def test_curate_archives_old_unpinned_and_keeps_pinned(tmp_path) -> None:
+    import os
+    from datetime import UTC, datetime
+
+    old = _write_skill(tmp_path, "old.md", "---\nname: oldskill\n---\nOld.")
+    stale = _write_skill(tmp_path, "stale.md", "---\nname: staleskill\n---\nStale.")
+    pinned = _write_skill(
+        tmp_path, "pinned.md", "---\nname: pinnedskill\npinned: true\n---\nPinned."
+    )
+    now = datetime.now(UTC).timestamp()
+    os.utime(old, (now - 40 * 86400, now - 40 * 86400))
+    os.utime(pinned, (now - 40 * 86400, now - 40 * 86400))
+    os.utime(stale, (now - 20 * 86400, now - 20 * 86400))
+
+    report = curate_project_skills(tmp_path, now=datetime.now(UTC))
+
+    assert report.archived == ("oldskill",)
+    assert report.stale == ("staleskill",)
+    assert report.pinned_skipped == ("pinnedskill",)
+    assert not old.exists()
+    assert (tmp_path / ".looplane" / "skills" / ".archive" / "old.md").exists()
+    assert stale.exists() and pinned.exists()
+    # Archived skills no longer load.
+    assert {skill.name for skill in load_project_skills(tmp_path)} == {"staleskill", "pinnedskill"}
