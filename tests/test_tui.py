@@ -4965,6 +4965,68 @@ async def test_mcp_selector_toggles_persisted_allowlist(tmp_path: Path, monkeypa
     assert saved["mcp_allowlist"] == []
 
 
+@pytest.mark.asyncio
+async def test_mcp_add_and_import_enable_servers_without_restart(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import json as _json
+    import os as _os
+
+    from looplane.mcp_client import mcp_user_config_path
+
+    monkeypatch.delenv("LOOPLANE_MCP_ALLOWLIST", raising=False)
+    codex = Path(_os.environ["CODEX_HOME"]) / "config.toml"
+    codex.parent.mkdir(parents=True, exist_ok=True)
+    codex.write_text('[mcp_servers.docs]\ncommand = "npx"\nargs = ["docs"]\n', encoding="utf-8")
+    closed: list[bool] = []
+
+    app = looplaneApp(
+        repository=tmp_path,
+        config=CliConfig(runtime="looplane-agent", provider="ollama"),
+        runner_factory=lambda *_: (FakeRunner(), FakeModel()),
+        providers=(("ollama", "Ollama local"),),
+    )
+
+    async with app.run_test(size=(120, 30)) as pilot:
+        original_close = app.aclose_resources
+
+        async def _record_close() -> None:
+            closed.append(True)
+            await original_close()
+
+        app.aclose_resources = _record_close  # type: ignore[method-assign]
+        composer = app.query_one("#task", MessageComposer)
+        composer.load_text(
+            "/mcp add ground https://ground.example/mcp --bearer-token-env-var G_TOKEN"
+        )
+        await pilot.press("enter")
+        await _wait_until(
+            lambda: any(item.title == "MCP server added" for item in app.query(TimelineEntry))
+        )
+        assert app.config.mcp_allowlist == ("ground",)
+
+        composer.load_text("/mcp")
+        await pilot.press("enter")
+        await _wait_until(lambda: bool(app.query(InlineSelectorBlock)))
+        selector = app.query_one(InlineSelectorBlock)
+        assert [option.value for option in selector.options] == ["ground", "import:docs"]
+        await pilot.press("down", "enter")
+        await _wait_until(
+            lambda: any(item.title == "MCP server imported" for item in app.query(TimelineEntry))
+        )
+        assert app.config.mcp_allowlist == ("ground", "docs")
+        assert len(closed) == 2
+
+    servers = _json.loads(mcp_user_config_path().read_text())["mcpServers"]
+    assert servers["ground"] == {
+        "url": "https://ground.example/mcp",
+        "bearerTokenEnvVar": "G_TOKEN",
+    }
+    assert servers["docs"] == {"command": "npx", "args": ["docs"]}
+    saved = _json.loads(Path(_os.environ["LOOPLANE_CONFIG"]).read_text())
+    assert saved["mcp_allowlist"] == ["ground", "docs"]
+
+
 def test_openrouter_guardrail_error_gets_actionable_hint() -> None:
     from looplane.models import _apply_error_hint
 

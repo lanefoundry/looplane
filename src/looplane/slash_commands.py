@@ -311,9 +311,9 @@ DEFAULT_COMMANDS: Final[tuple[CommandMetadata, ...]] = (
     ),
     CommandMetadata(
         SlashCommand.MCP,
-        "List MCP servers, or toggle one by name.",
+        "List, toggle, add, or import MCP servers.",
         ArgumentExpectation.OPTIONAL,
-        "name",
+        "name|add <name> <url>|add <name> -- <cmd>|import [name]",
     ),
     CommandMetadata(
         SlashCommand.EXIT,

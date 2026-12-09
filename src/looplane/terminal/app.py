@@ -171,6 +171,7 @@ if TYPE_CHECKING:
     from looplane.provider_verification import VerificationResult
 
 _AUTOMATIC_MODEL = "__automatic__"
+_MCP_IMPORT_PREFIX = "import:"
 _IDLE_CONFIRM_WINDOW_S = 0.8
 _INTERRUPT_ESCALATION_S = 5.0
 _UNDO_SEND_WINDOW_S = 1.5
@@ -600,6 +601,8 @@ class looplaneApp(App[RunResult | None]):
         self._write_notice(
             "Conversation ready · side effects require approval · isolated workspace"
         )
+        if self._runtime() == "looplane-agent":
+            self.call_after_refresh(self._write_mcp_setup_hint)
         if self.config.runtime is None and not (self.config.provider and self.config.model):
             self._run_configuration(defer_model=True, exit_on_cancel=True)
         elif self.initial_prompt:
@@ -1531,6 +1534,16 @@ class looplaneApp(App[RunResult | None]):
         self._refresh_context()
         self.query_one("#status", Static).update(f"Using provider · {provider}")
 
+    def _write_mcp_setup_hint(self) -> None:
+        from looplane.mcp_setup import setup_hint
+
+        try:
+            hint = setup_hint(self.repository)
+        except Exception:  # noqa: BLE001 - a setup hint must never break the session
+            return
+        if hint:
+            self._write_notice(hint)
+
     def _show_mcp_selector(self) -> None:
         if self._runtime() != "looplane-agent":
             self.query_one("#status", Static).update(
@@ -1540,34 +1553,45 @@ class looplaneApp(App[RunResult | None]):
         entries = self._mcp_entries()
         if entries is None:
             return
-        if not entries:
+        from looplane.mcp_client import effective_mcp_allowlist
+        from looplane.mcp_setup import importable_candidates
+
+        candidates = importable_candidates(self.repository)
+        if not entries and not candidates:
             self.query_one("#status", Static).update(
-                "No MCP servers configured · run `looplane mcp add <name> -- <command...>` first"
+                "No MCP servers configured · /mcp add <name> <url> or /mcp add <name> -- <command>"
             )
             return
-        from looplane.mcp_client import effective_mcp_allowlist
-
         allowed = effective_mcp_allowlist()
+        configured_options = tuple(
+            InlineSelectorOption(
+                value=entry.config.name,
+                label=entry.config.name,
+                description=(
+                    f"{entry.scope} · "
+                    f"{'allowlisted' if entry.config.name in allowed else 'not allowlisted'}"
+                    f"{'' if entry.config.enabled else ' · disabled in config'}"
+                ),
+                selected=entry.config.name in allowed,
+            )
+            for entry in entries
+        )
+        import_options = tuple(
+            InlineSelectorOption(
+                value=f"{_MCP_IMPORT_PREFIX}{server.name}",
+                label=f"+ {server.name}",
+                description=f"import from {server.source_label} and enable",
+            )
+            for server in candidates
+        )
         self._show_inline_selector(
             command="mcp",
             title="MCP servers",
             description=(
-                "Toggle which configured MCP servers may spawn for looplane-agent. "
-                "Selecting an entry flips its allowlist state for the next turn."
+                "Toggle which configured MCP servers may spawn for looplane-agent, or "
+                "import one configured for another agent. Changes apply from the next turn."
             ),
-            options=tuple(
-                InlineSelectorOption(
-                    value=entry.config.name,
-                    label=entry.config.name,
-                    description=(
-                        f"{entry.scope} · "
-                        f"{'allowlisted' if entry.config.name in allowed else 'not allowlisted'}"
-                        f"{'' if entry.config.enabled else ' · disabled in config'}"
-                    ),
-                    selected=entry.config.name in allowed,
-                )
-                for entry in entries
-            ),
+            options=configured_options + import_options,
         )
 
     def _mcp_entries(self):
@@ -1578,6 +1602,107 @@ class looplaneApp(App[RunResult | None]):
         except McpError as exc:
             self.query_one("#status", Static).update(f"MCP config error: {exc}")
             return None
+
+    def _route_mcp_command(self, requested: str) -> None:
+        import shlex
+
+        try:
+            tokens = shlex.split(requested)
+        except ValueError as exc:
+            self.query_one("#status", Static).update(f"MCP: {exc}")
+            return
+        if requested.startswith(_MCP_IMPORT_PREFIX):
+            self._apply_mcp_setup("import", [requested.removeprefix(_MCP_IMPORT_PREFIX)])
+        elif tokens[:1] in (["add"], ["import"]):
+            self._apply_mcp_setup(tokens[0], tokens[1:])
+        else:
+            self._apply_mcp_command(requested)
+
+    @work(exclusive=True, group="configuration")
+    async def _apply_mcp_setup(self, action: str, arguments: list[str]) -> None:
+        """Handle ``/mcp add`` and ``/mcp import``: write config, allowlist, reload."""
+
+        token = self._binding.capture()
+        status = self.query_one("#status", Static)
+        if self._runtime() != "looplane-agent":
+            status.update("MCP applies to the looplane runtime · /runtime looplane first")
+            return
+        from looplane.mcp_client import McpError, upsert_mcp_server
+        from looplane.mcp_setup import (
+            McpSetupError,
+            config_path_for_scope,
+            describe_candidate,
+            import_external_servers,
+            importable_candidates,
+            parse_add_arguments,
+        )
+
+        added: list[str] = []
+        details: list[str] = []
+        try:
+            if action == "add":
+                name, payload = parse_add_arguments(arguments)
+                path = config_path_for_scope(self.repository, "user")
+                upsert_mcp_server(path, name, payload, private=True)
+                added.append(name)
+                details.append(f"{name} · saved to {path}")
+            else:
+                if not arguments:
+                    candidates = importable_candidates(self.repository)
+                    if not candidates:
+                        status.update(
+                            "No importable MCP servers in Codex, Claude Code, or OpenCode"
+                        )
+                        return
+                    listing = "\n".join(describe_candidate(server) for server in candidates)
+                    self._write_timeline(
+                        "MCP servers available to import",
+                        f"{listing}\n/mcp import <name> to import and enable one",
+                    )
+                    return
+                result = import_external_servers(self.repository, arguments, scope="user")
+                for server in result.imported:
+                    added.append(server.name)
+                    details.append(describe_candidate(server))
+                    details.extend(f"  note: {note}" for note in server.notes)
+                details.extend(f"{name} · already configured" for name in result.already_configured)
+                details.extend(
+                    f"{server.name} · skipped: {server.skipped_reason}" for server in result.skipped
+                )
+                details.extend(
+                    f"{name} · not found in other agents' config" for name in result.unknown
+                )
+        except (McpSetupError, McpError) as exc:
+            if self._binding.current(token):
+                status.update(f"MCP {action} failed: {exc}")
+            return
+        if not self._binding.current(token):
+            return
+        if not added:
+            self._write_timeline("MCP import skipped", "\n".join(details) or None)
+            status.update("MCP: nothing imported")
+            return
+        previous_config = self.config
+        allowlist = tuple(dict.fromkeys((*self.config.mcp_allowlist, *added)))
+        self.config = self.config.model_copy(update={"mcp_allowlist": allowlist})
+        try:
+            await self._persist_default_config()
+            if not self._binding.current(token):
+                return
+            await self.aclose_resources()
+            if not self._binding.current(token):
+                return
+        except Exception as exc:  # noqa: BLE001 - restore prior config and report
+            if not self._binding.current(token):
+                return
+            self.config = previous_config
+            status.update(f"MCP {action} failed: {exc}")
+            return
+        verb = "added" if action == "add" else "imported"
+        self._write_timeline(
+            f"MCP server {verb}", "\n".join([*details, "enabled · applies from the next turn"])
+        )
+        status.update(f"MCP server {verb} · {', '.join(added)}")
 
     @work(exclusive=True, group="configuration")
     async def _apply_mcp_command(self, requested: str) -> None:
@@ -1831,7 +1956,7 @@ class looplaneApp(App[RunResult | None]):
         elif kind == "provider":
             self._apply_provider_command(value)
         elif kind == "mcp":
-            self._apply_mcp_command(value)
+            self._route_mcp_command(value)
         elif kind == "permissions":
             self._apply_permission_command(value)
         elif kind == "thinking":
@@ -2009,7 +2134,7 @@ class looplaneApp(App[RunResult | None]):
             return
         if command is SlashCommand.MCP:
             if argument:
-                self._apply_mcp_command(argument)
+                self._route_mcp_command(argument)
             else:
                 self._show_mcp_selector()
             return

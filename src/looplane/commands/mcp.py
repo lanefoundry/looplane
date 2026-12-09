@@ -3,7 +3,8 @@
 ``add`` writes the project ``.mcp.json`` (or the user ``mcp.json``) and records
 the operator's approval in the persisted CLI-config allowlist, so a configured
 server spawns without re-exporting ``LOOPLANE_MCP_ALLOWLIST`` in every shell.
-OAuth login stays with ``looplane auth login-mcp``.
+``import`` does the same for servers already configured for Codex, Claude Code,
+or OpenCode. OAuth login stays with ``looplane auth login-mcp``.
 """
 
 from __future__ import annotations
@@ -12,7 +13,6 @@ import asyncio
 import time
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
 from urllib.parse import urlparse
 
 import typer
@@ -44,16 +44,6 @@ def _allowlist_remove(name: str) -> None:
         _set_persisted_allowlist([entry for entry in current if entry != name])
 
 
-def _parse_key_values(items: Iterable[str], *, kind: str) -> dict[str, str]:
-    values: dict[str, str] = {}
-    for item in items:
-        key, separator, value = item.partition("=")
-        if not separator or not key.strip():
-            raise typer.BadParameter(f"--{kind} entries must look like KEY=VALUE, got {item!r}")
-        values[key.strip()] = value
-    return values
-
-
 def mcp_add(
     name: str,
     *,
@@ -69,44 +59,28 @@ def mcp_add(
 
     from pydantic import ValidationError
 
-    from looplane.mcp_client import (
-        MCP_CONFIG_FILE,
-        McpError,
-        mcp_user_config_path,
-        upsert_mcp_server,
+    from looplane.mcp_client import McpError, upsert_mcp_server
+    from looplane.mcp_setup import (
+        McpSetupError,
+        build_server_payload,
+        config_path_for_scope,
+        parse_key_values,
     )
 
     if scope not in {"project", "user"}:
         raise typer.BadParameter(f"--scope must be project or user, got {scope!r}")
-    payload: dict[str, Any] = {}
-    if url is not None:
-        if trailing:
-            raise typer.BadParameter("pass either --url or a command after --, not both")
-        if env_items:
-            raise typer.BadParameter("--env only applies to stdio servers")
-        payload["url"] = url
-        if bearer_token_env_var is not None:
-            payload["bearerTokenEnvVar"] = bearer_token_env_var
-    else:
-        if not trailing:
-            raise typer.BadParameter(
-                "provide --url <url> for a remote server, or -- <command> [args...] for a local one"
-            )
-        if header_items:
-            raise typer.BadParameter("--header only applies to --url servers")
-        if bearer_token_env_var is not None:
-            raise typer.BadParameter("--bearer-token-env-var only applies to --url servers")
-        payload["command"] = trailing[0]
-        if len(trailing) > 1:
-            payload["args"] = trailing[1:]
-    env = _parse_key_values(env_items, kind="env")
-    if env:
-        payload["env"] = env
-    headers = _parse_key_values(header_items, kind="header")
-    if headers:
-        payload["headers"] = headers
+    try:
+        payload = build_server_payload(
+            url=url,
+            command=trailing,
+            env=parse_key_values(env_items, kind="env"),
+            headers=parse_key_values(header_items, kind="header"),
+            bearer_token_env_var=bearer_token_env_var,
+        )
+    except McpSetupError as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
-    path = repository / MCP_CONFIG_FILE if scope == "project" else mcp_user_config_path()
+    path = config_path_for_scope(repository, scope)
     try:
         upsert_mcp_server(path, name, payload, private=scope == "user")
     except (McpError, ValidationError) as exc:
@@ -143,6 +117,10 @@ def mcp_list(*, repository: Path) -> None:
             "No MCP servers configured. Add one with: "
             "looplane mcp add <name> -- <command> [args...]"
         )
+        from looplane.mcp_setup import setup_hint
+
+        if hint := setup_hint(repository, surface="cli"):
+            typer.echo(hint)
         return
     allowed = effective_mcp_allowlist()
     for entry in entries:
@@ -208,3 +186,74 @@ def mcp_set_enabled(name: str, *, repository: Path, enabled: bool) -> None:
         typer.echo(f"MCP server {name!r} enabled (allowlisted).")
     else:
         typer.echo(f"MCP server {name!r} disabled (removed from the allowlist).")
+
+
+def mcp_import(
+    names: list[str],
+    *,
+    repository: Path,
+    scope: str,
+    sources: list[str],
+    import_all: bool,
+    overwrite: bool,
+) -> None:
+    """Import MCP servers already configured for Codex, Claude Code, or OpenCode."""
+
+    from looplane.mcp_setup import (
+        EXTERNAL_SOURCES,
+        McpSetupError,
+        describe_candidate,
+        discover_external_mcp_servers,
+        import_external_servers,
+        importable_candidates,
+    )
+
+    if scope not in {"project", "user"}:
+        raise typer.BadParameter(f"--scope must be project or user, got {scope!r}")
+    unknown_sources = [source for source in sources if source not in EXTERNAL_SOURCES]
+    if unknown_sources:
+        choices = ", ".join(EXTERNAL_SOURCES)
+        raise typer.BadParameter(
+            f"unknown --from {', '.join(unknown_sources)}; choose from {choices}"
+        )
+    selected_sources = tuple(sources) or EXTERNAL_SOURCES
+    candidates = importable_candidates(repository, sources=selected_sources)
+    if import_all:
+        names = [server.name for server in candidates]
+    if not names:
+        if not candidates:
+            typer.echo("No importable MCP servers found in Codex, Claude Code, or OpenCode config.")
+        else:
+            typer.echo("Importable MCP servers:")
+            for server in candidates:
+                typer.echo(f"  {describe_candidate(server)}")
+            typer.echo("Import with: looplane mcp import <name> [<name>...]   (or --all)")
+        skipped = [
+            server
+            for server in discover_external_mcp_servers(repository, sources=selected_sources)
+            if not server.importable and server.name not in {c.name for c in candidates}
+        ]
+        for server in skipped:
+            typer.echo(f"  skipped {server.name} ({server.source_label}): {server.skipped_reason}")
+        return
+    try:
+        result = import_external_servers(
+            repository, names, scope=scope, overwrite=overwrite, sources=selected_sources
+        )
+    except McpSetupError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    for server in result.imported:
+        _allowlist_add(server.name)
+        typer.echo(f"Imported {describe_candidate(server)} → {result.path} (allowlisted)")
+        for note in server.notes:
+            typer.echo(f"  note: {note}")
+    for name in result.already_configured:
+        typer.echo(f"Skipped {name}: already configured in looplane (use --overwrite to replace)")
+    for server in result.skipped:
+        typer.echo(f"Skipped {server.name} ({server.source_label}): {server.skipped_reason}")
+    for name in result.unknown:
+        typer.echo(f"Not found in other agents' config: {name}")
+    if result.imported:
+        typer.echo("New sessions (or the next TUI turn after /mcp) will load them.")
+    if not result.imported and (result.unknown or result.skipped):
+        raise typer.Exit(code=1)

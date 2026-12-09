@@ -1109,6 +1109,44 @@ def skills_curate(
     return skills.skills_curate(repository=repository or Path.cwd(), dry_run=dry_run)
 
 
+@mcp_app.command("import")
+def mcp_import(
+    names: Annotated[
+        list[str] | None,
+        typer.Argument(help="Server names to import; omit to list what can be imported"),
+    ] = None,
+    source: Annotated[
+        list[str] | None,
+        typer.Option("--from", help="codex, claude, or opencode; repeatable (default: all)"),
+    ] = None,
+    import_all: Annotated[
+        bool, typer.Option("--all", help="Import every importable server")
+    ] = False,
+    scope: Annotated[
+        str,
+        typer.Option("--scope", help="user (user mcp.json, default) or project (.mcp.json)"),
+    ] = "user",
+    overwrite: Annotated[
+        bool, typer.Option("--overwrite", help="Replace servers looplane already has")
+    ] = False,
+    repository: Annotated[
+        Path | None,
+        typer.Option("--repo", "--cd", "-C", exists=True, file_okay=False),
+    ] = None,
+) -> None:
+    "Import MCP servers from Codex, Claude Code, or OpenCode config and allowlist them."
+    from looplane.commands import mcp
+
+    return mcp.mcp_import(
+        names or [],
+        repository=repository or Path.cwd(),
+        scope=scope,
+        sources=source or [],
+        import_all=import_all,
+        overwrite=overwrite,
+    )
+
+
 @mcp_app.command("list")
 def mcp_list(
     repository: Annotated[
