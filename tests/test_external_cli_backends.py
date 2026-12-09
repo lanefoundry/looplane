@@ -13,6 +13,7 @@ from pathlib import Path
 
 from looplane.backends import ExternalAgentEvent, ExternalAgentTask
 from looplane.external_cli_base import StreamJsonCliBackend
+from looplane.hermes_backend import HermesBackend
 from looplane.omp_backend import OmpBackend
 from looplane.openclaw_backend import OpenClawBackend
 from looplane.opencode_backend import OpenCodeBackend
@@ -247,6 +248,36 @@ def test_openclaw_end_to_end_fake_cli(tmp_path: Path) -> None:
     result = _normalized_via_run(backend, OPENCLAW_OK_ENVELOPE, tmp_path)
     assert result.status.value == "completed"
     assert result.summary == "Done editing"
+
+
+def test_hermes_argv_shape() -> None:
+    backend = HermesBackend(executable="hermes")
+    assert backend._argv("hermes", "prompt") == ("hermes", "-z", "prompt")
+    with_model = HermesBackend(executable="hermes", model="anthropic/claude-sonnet-4.6")
+    assert with_model._argv("hermes", "prompt") == (
+        "hermes",
+        "-z",
+        "prompt",
+        "-m",
+        "anthropic/claude-sonnet-4.6",
+    )
+
+
+def test_hermes_normalizes_plain_final_text() -> None:
+    backend = HermesBackend(executable="hermes")
+    events, malformed = backend._normalize("All done.\nChanged 2 files.\n")
+    assert malformed is False
+    assert len(events) == 1
+    assert events[0].event_type == "message"
+    assert events[0].text == "All done.\nChanged 2 files."
+    assert backend._normalize("  \n") == ((), False)
+
+
+def test_hermes_end_to_end_fake_cli(tmp_path: Path) -> None:
+    backend = HermesBackend(executable="hermes")
+    result = _normalized_via_run(backend, "Hermes final answer", tmp_path)
+    assert result.status.value == "completed"
+    assert result.summary == "Hermes final answer"
 
 
 def test_pi_toolcall_end_captures_tool_name(tmp_path: Path) -> None:

@@ -206,6 +206,24 @@ RUNTIME_REGISTRY: dict[str, RuntimeAdapter] = {
             }
         ),
     ),
+    "hermes": RuntimeAdapter(
+        slug="hermes",
+        label="Hermes Agent · self-improving agent (oneshot)",
+        kind=RuntimeKind.EXTERNAL,
+        executable="hermes",
+        backend="looplane.hermes_runner.HermesRunner",
+        model_options=(
+            ("Automatic · configured provider (recommended)", None),
+            ("Anthropic · Claude Sonnet", "anthropic/claude-sonnet-4.6"),
+        ),
+        capabilities=frozenset(
+            {
+                RuntimeCapability.MODEL_SWITCHING,
+                RuntimeCapability.CANCELLATION,
+                RuntimeCapability.DIFF_REPORTING,
+            }
+        ),
+    ),
     "looplane-agent": RuntimeAdapter(
         slug="looplane-agent",
         label="looplane · API key or local model",

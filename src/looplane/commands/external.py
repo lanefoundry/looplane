@@ -265,6 +265,42 @@ def _run_pi_backend(
     )
 
 
+def _run_hermes_backend(
+    prompt: str | None = None,
+    instruction: str | None = None,
+    repository: Path | None = None,
+    check: list[str] | None = None,
+    allowed_path: list[str] | None = None,
+    model: str | None = None,
+    run_root: Path = _paths.DEFAULT_RUN_ROOT,
+    task_id: str = "hermes-task",
+    timeout_seconds: float = 300.0,
+    allow_external_modify: bool = False,
+    unsafe_local_exec: bool = False,
+) -> None:
+    """Delegate to the installed Hermes Agent oneshot in an isolated clone,
+    then audit it with looplane."""
+
+    backend = _bootstrap.build_external_backend(
+        "hermes", executable="hermes", model=model, timeout_seconds=timeout_seconds
+    )
+    _run_external_coding(
+        require_model=False,
+        backend=backend,
+        prompt=prompt,
+        instruction=instruction,
+        repository=repository,
+        check=check,
+        allowed_path=allowed_path,
+        run_root=run_root,
+        task_id=task_id,
+        timeout_seconds=timeout_seconds,
+        allow_external_modify=allow_external_modify,
+        unsafe_local_exec=unsafe_local_exec,
+        model=model,
+    )
+
+
 def _run_openclaw_backend(
     prompt: str | None = None,
     instruction: str | None = None,
