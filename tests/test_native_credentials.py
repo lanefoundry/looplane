@@ -9,6 +9,7 @@ from looplane.native_credentials import (
     NATIVE_CREDENTIAL_FIELDS,
     NativeCredentialStore,
     clear_native_credential,
+    env_override_name,
     missing_native_fields,
     native_credential_path,
     resolve_native_field,
@@ -42,6 +43,24 @@ def test_env_var_takes_precedence_over_stored_credential(tmp_path: Path, monkeyp
     monkeypatch.setenv("ANTHROPIC_API_KEY", "env-secret")
 
     assert resolve_native_field("anthropic", "api_key") == "env-secret"
+
+
+def test_env_override_name_reports_shadowing_env_var(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    assert env_override_name("anthropic", "api_key") is None
+    # A stored credential does not count as an override.
+    save_native_credential("anthropic", {"api_key": "stored-secret"})
+    assert env_override_name("anthropic", "api_key") is None
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "env-secret")
+    assert env_override_name("anthropic", "api_key") == "ANTHROPIC_API_KEY"
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "google-secret")
+    assert env_override_name("gemini", "api_key") == "GOOGLE_API_KEY"
 
 
 def test_gemini_accepts_either_env_alias(tmp_path: Path, monkeypatch) -> None:

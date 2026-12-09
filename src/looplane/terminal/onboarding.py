@@ -407,7 +407,21 @@ class OnboardingModal(ModalScreen[TuiConfigurationSelection | None]):
             await container.mount(Input(password=True, id=f"field-{field}"))
         if not self.credential_only:
             self.query_one("#credential-title", Label).update(f"Connect {provider}")
-        self.query_one("#credential-result", Static).update("")
+        # A set env var shadows whatever gets stored here (env-first resolution), so a
+        # key replaced in this modal would silently stay ineffective. Say so up front.
+        from looplane.native_credentials import env_override_name
+
+        shadowed = [
+            name
+            for name in (env_override_name(provider, field) for field in fields)
+            if name is not None
+        ]
+        self.query_one("#credential-result", Static).update(
+            f"⚠ {', '.join(shadowed)} is set in your environment and takes precedence "
+            "over the stored key — unset it there to use the key entered here."
+            if shadowed
+            else ""
+        )
         self._set_credential_verifying(False)
         continue_id = "save" if self.credential_only else "credential-continue"
         self.query_one(f"#{continue_id}", Button).disabled = False
