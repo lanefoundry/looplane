@@ -1322,7 +1322,10 @@ class looplaneApp(App[RunResult | None]):
             available = non_recent[:auto_end] + recent_entries + non_recent[auto_end:]
         options = self._model_selector_options(available, selected)
         active = self._runtime_reported_model
-        description = "Switch models for this conversation."
+        description = (
+            "Switch models for this conversation. "
+            "To replace a provider API key, run /provider <name>."
+        )
         if active and selected is None:
             description += f" Active model: {active}."
         self._show_inline_selector(
@@ -1416,7 +1419,8 @@ class looplaneApp(App[RunResult | None]):
             title="Select provider",
             description=(
                 f"API provider for looplane-agent · active: {current or 'none'}. "
-                "Switching keeps the transcript and resets the model loop."
+                "Switching keeps the transcript and resets the model loop. "
+                "Re-selecting the active provider replaces its API key."
             ),
             options=tuple(
                 InlineSelectorOption(
@@ -1448,7 +1452,36 @@ class looplaneApp(App[RunResult | None]):
         provider = available[normalized][0]
         previous = self.config.provider
         if provider == previous:
-            self.query_one("#status", Static).update(f"Provider unchanged · {provider}")
+            # Re-selecting the active provider is how a present-but-invalid API key
+            # gets replaced; without this the command was a dead end for exactly the
+            # "my key stopped working" case (missing-key prompts never fire then).
+            from looplane.native_credentials import NATIVE_CREDENTIAL_FIELDS
+
+            if provider not in NATIVE_CREDENTIAL_FIELDS:
+                self.query_one("#status", Static).update(f"Provider unchanged · {provider}")
+                return
+            if not await self._ensure_native_credentials(provider, force=True):
+                if not self._binding.current(token):
+                    return
+                self.query_one("#status", Static).update("API key change cancelled")
+                return
+            if not self._binding.current(token):
+                return
+            try:
+                await self.aclose_resources()
+                if not self._binding.current(token):
+                    return
+            except Exception as exc:  # noqa: BLE001 - teardown failure is reported, key stays saved
+                if not self._binding.current(token):
+                    return
+                self.query_one("#status", Static).update(f"API key saved · rebuild failed: {exc}")
+                return
+            self._write_timeline(
+                "API key replaced",
+                f"{provider} · stored locally for looplane-agent · conversation retained",
+            )
+            self._refresh_context()
+            self.query_one("#status", Static).update(f"API key replaced · {provider}")
             return
         if not await self._ensure_native_credentials(provider):
             if not self._binding.current(token):
@@ -2341,11 +2374,16 @@ class looplaneApp(App[RunResult | None]):
                 return
             self._write_timeline("Config", f"Could not persist default: {exc}")
 
-    async def _ensure_native_credentials(self, provider: str | None = None) -> bool:
-        """Prompt for and store a missing looplane-agent provider credential, if any.
+    async def _ensure_native_credentials(
+        self, provider: str | None = None, *, force: bool = False
+    ) -> bool:
+        """Prompt for and store a looplane-agent provider credential.
 
-        Returns ``True`` when the switch should proceed (nothing was missing, or the
-        user supplied and saved it) and ``False`` when the user cancelled.
+        Without ``force`` this only prompts when a required field is missing, so a
+        present-but-invalid key never re-prompts. ``force=True`` always prompts, which
+        is how an existing key gets replaced. Returns ``True`` when the caller should
+        proceed (nothing was missing, or the user supplied and saved it) and ``False``
+        when the user cancelled.
         """
 
         from looplane.native_credentials import NATIVE_CREDENTIAL_FIELDS, missing_native_fields
@@ -2354,7 +2392,7 @@ class looplaneApp(App[RunResult | None]):
         if provider is None:
             return True
         fields = NATIVE_CREDENTIAL_FIELDS.get(provider)
-        if fields is None or not missing_native_fields(provider):
+        if fields is None or (not force and not missing_native_fields(provider)):
             return True
         token = self._binding.capture()
         modal = OnboardingModal(

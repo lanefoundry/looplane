@@ -124,6 +124,15 @@ class NativeCredentialStore:
         return True
 
 
+def env_override_name(provider: str, field: str) -> str | None:
+    """Name of the env var currently shadowing the stored value for this field, if any."""
+
+    for env_name in _ENV_VARS.get(provider, {}).get(field, ()):
+        if os.environ.get(env_name):
+            return env_name
+    return None
+
+
 def resolve_native_field(provider: str, field: str) -> str | None:
     """Env var(s) first, then the stored credential; ``None`` when neither is set."""
 
