@@ -41,6 +41,7 @@ def test_default_registry_exposes_discoverable_metadata() -> None:
         SlashCommand.ADD,
         SlashCommand.REMOVE,
         SlashCommand.FALLBACK,
+        SlashCommand.MCP,
         SlashCommand.EXIT,
     ]
     assert all(metadata.description for metadata in commands)
@@ -67,6 +68,8 @@ def test_default_registry_exposes_discoverable_metadata() -> None:
         ("/remember user: concise replies", SlashCommand.REMEMBER, "user: concise replies"),
         ("/permissions", SlashCommand.PERMISSIONS, None),
         ("/permissions clear", SlashCommand.PERMISSIONS, "clear"),
+        ("/mcp", SlashCommand.MCP, None),
+        ("/mcp mempalace", SlashCommand.MCP, "mempalace"),
         ("/exit", SlashCommand.EXIT, None),
         ("/quit", SlashCommand.EXIT, None),
     ],
@@ -91,7 +94,10 @@ def test_alias_preserves_invoked_name_while_canonicalizing_command() -> None:
 
 def test_completion_requires_leading_slash_and_filters_names_and_aliases() -> None:
     assert complete_slash_commands("model") == ()
-    assert [item.command for item in complete_slash_commands("/m")] == [SlashCommand.MODEL]
+    assert [item.command for item in complete_slash_commands("/m")] == [
+        SlashCommand.MODEL,
+        SlashCommand.MCP,
+    ]
     assert [item.command for item in complete_slash_commands("/co")] == [
         SlashCommand.HISTORY,
         SlashCommand.COMPACT,

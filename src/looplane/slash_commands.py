@@ -37,6 +37,7 @@ class SlashCommand(StrEnum):
     ADD = "add"
     REMOVE = "remove"
     FALLBACK = "fallback"
+    MCP = "mcp"
     EXIT = "exit"
 
 
@@ -307,6 +308,12 @@ DEFAULT_COMMANDS: Final[tuple[CommandMetadata, ...]] = (
         "Add, view, or clear fallback models.",
         ArgumentExpectation.OPTIONAL,
         "model|clear",
+    ),
+    CommandMetadata(
+        SlashCommand.MCP,
+        "List MCP servers, or toggle one by name.",
+        ArgumentExpectation.OPTIONAL,
+        "name",
     ),
     CommandMetadata(
         SlashCommand.EXIT,

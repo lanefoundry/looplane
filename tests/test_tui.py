@@ -4834,6 +4834,53 @@ async def test_provider_switch_defaults_to_preferred_model_not_first(
         assert app.config.model == "deepseek-chat"
 
 
+@pytest.mark.asyncio
+async def test_mcp_selector_toggles_persisted_allowlist(tmp_path: Path, monkeypatch) -> None:
+    import json as _json
+    import os as _os
+
+    monkeypatch.delenv("LOOPLANE_MCP_ALLOWLIST", raising=False)
+    (tmp_path / ".mcp.json").write_text(
+        _json.dumps({"mcpServers": {"mem": {"command": "npx"}}}),
+        encoding="utf-8",
+    )
+
+    app = looplaneApp(
+        repository=tmp_path,
+        config=CliConfig(runtime="looplane-agent", provider="ollama"),
+        runner_factory=lambda *_: (FakeRunner(), FakeModel()),
+        providers=(("ollama", "Ollama local"),),
+    )
+
+    async with app.run_test(size=(120, 30)) as pilot:
+        composer = app.query_one("#task", MessageComposer)
+        composer.load_text("/mcp")
+        await pilot.press("enter")
+
+        await _wait_until(lambda: bool(app.query(InlineSelectorBlock)))
+        selector = app.query_one(InlineSelectorBlock)
+        assert selector.kind == "mcp"
+        assert [option.value for option in selector.options] == ["mem"]
+        assert selector.options[0].selected is False
+
+        await pilot.press("enter")
+        await _wait_until(lambda: not app.query(InlineSelectorBlock))
+        await _wait_until(
+            lambda: any(item.title == "MCP server enabled" for item in app.query(TimelineEntry))
+        )
+        assert app.config.mcp_allowlist == ("mem",)
+
+        composer.load_text("/mcp mem")
+        await pilot.press("enter")
+        await _wait_until(
+            lambda: any(item.title == "MCP server disabled" for item in app.query(TimelineEntry))
+        )
+        assert app.config.mcp_allowlist == ()
+
+    saved = _json.loads(Path(_os.environ["LOOPLANE_CONFIG"]).read_text())
+    assert saved["mcp_allowlist"] == []
+
+
 def test_openrouter_guardrail_error_gets_actionable_hint() -> None:
     from looplane.models import _apply_error_hint
 
