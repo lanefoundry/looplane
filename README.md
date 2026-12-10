@@ -33,6 +33,9 @@ The project provides a provider-neutral `ModelProvider` contract with canonical 
 - External runtime adapters for official Claude Code, official Codex CLI, OpenCode, Pi, OMP, OpenClaw, and Hermes Agent, all operating inside disposable clones.
 - Repository-local `.looplane/skills/*.md`, opt-in blocking hooks, plugin manifests, IDE/LSP snapshots, and a VS Code bridge scaffold under `editors/vscode`.
 - Native MCP client support with looplane-owned OAuth grants and approval classification for MCP tools/resources.
+  - `looplane mcp import [name...|--all]` (TUI: `/mcp import`) copies servers already configured for Codex, Claude Code, or OpenCode; `looplane mcp add` / `/mcp add <name> <url>` add new ones. Both allowlist what they write.
+  - `${VAR}` and `${VAR:-default}` are expanded in `env` and `headers` (never in `command`, `args`, or `url`); an unset variable fails the server instead of sending an empty value.
+  - MCP approvals offer "Always allow <tool>" and "Always allow every <server> tool", saved as `mcp__server__tool` / `mcp__server` allow rules. Tools that declare `readOnlyHint` run without a prompt.
 - Programmatic subagent dispatch and native bounded `dispatch_subagents` fan-out for general and coder child workspaces.
 - Cross-session memory with `save_memory` and `recall_memory` tools, automatic memory extraction from conversations, and memory-aware prompt assembly via `agent/context.py`.
 - Conversation persistence, WebSocket attach with multi-session tab support (per-tab isolated controllers, shared read-only workspace context, session resume on reconnect), deterministic replay/fork helpers, SDK facade, session usage summaries, cost estimates, and OpenTelemetry GenAI export.
@@ -360,6 +363,7 @@ CLI runtimes.
 
 - **Deny rules are authoritative.** `--deny-tool` rules (e.g. `--deny-tool 'shell(rm *)'`), the critical command floor (`rm -rf /`, `curl … | sh`, …), and timeout-denied suspicious commands are evaluated before the auto-approve branch and cannot be overridden.
 - **Remote writes still ask.** `publish_changes` pushes outside the disposable workspace, so it is always prompted.
+- **Protected paths still ask.** Writes that target `.git/`, `.looplane/`, `.claude/`, `.codex/`, `.vscode/`, `.mcp.json`, shell startup files (`.bashrc`, `.zshrc`, …), `.gitconfig`, `.envrc` and similar — through file tools or shell commands that mention them — always prompt, even when an allow rule matches. This is a best-effort text check, not a sandbox.
 - **Root/sudo is refused.** `--dangerous` exits immediately when run as root unless inside a sandbox (`LOOPLANE_SANDBOX=1`).
 
 Independently of `--dangerous`, shell commands made only of known read-only programs (`ls`, `cat`, `head`, `rg`, `git status/log/diff`, …) run without a prompt even when chained with `;`, `&&`, or `|`.
