@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TypeVar
@@ -270,6 +272,10 @@ class AgentRunner:
         self._lifecycle = BoundedRunLifecycle(self._persistence)
         self._run_dir_initialized = False
         self._consecutive_read_only_steps = 0
+        self._loop_failure_signature: tuple[str, str] | None = None
+        self._loop_signature_streak = 0
+        self._loop_any_failure_streak = 0
+        self._pending_loop_hint: InjectedContext | None = None
         self._budget_reminders_sent: set[float] = set()
         self._verification_cache = VerificationCache()
         self._executor: ToolExecutor | None = None
@@ -960,6 +966,51 @@ class AgentRunner:
             f"> limit {max_total_tokens:,}."
         )
 
+    async def _note_tool_outcome(self, call: ToolCall, observation: ToolObservation) -> None:
+        """Track consecutive executed-tool failures and inject a one-shot loop hint."""
+
+        if observation.ok:
+            self._loop_failure_signature = None
+            self._loop_signature_streak = 0
+            self._loop_any_failure_streak = 0
+            return
+        payload = json.dumps(call.arguments, sort_keys=True, default=str)
+        signature = (call.name, hashlib.sha256(payload.encode("utf-8")).hexdigest())
+        if getattr(self, "_loop_failure_signature", None) == signature:
+            signature_streak = getattr(self, "_loop_signature_streak", 0) + 1
+        else:
+            signature_streak = 1
+        self._loop_failure_signature = signature
+        self._loop_signature_streak = signature_streak
+        any_streak = getattr(self, "_loop_any_failure_streak", 0) + 1
+        self._loop_any_failure_streak = any_streak
+        if getattr(self, "_pending_loop_hint", None) is not None:
+            return
+        if signature_streak < 3 and any_streak < 6:
+            return
+        hint = InjectedContext(
+            source="loop_hint",
+            content=(
+                f"Loop hint: '{call.name}' has failed repeatedly "
+                f"({signature_streak} time(s) with the same arguments, {any_streak} "
+                "consecutive tool failures). Stop retrying the same call: inspect the "
+                "error, and try a different approach -- different arguments, a different "
+                "tool, or reading more context first -- before retrying."
+            ),
+        )
+        state = getattr(self, "_state", None)
+        if state is None:
+            state = TurnState()
+            self._state = state
+        state.messages.append(hint)
+        self._pending_loop_hint = hint
+        await self._event(
+            "tool.loop_hint_injected",
+            tool_name=call.name,
+            signature_streak=signature_streak,
+            consecutive_failures=any_streak,
+        )
+
     def _maybe_inject_budget_reminder(self, steps_used: int, steps_total: int) -> None:
         if steps_total < 6:
             return
@@ -1255,6 +1306,7 @@ class AgentRunner:
             deadline=deadline,
         )
         await verification.finish_manual_check(check, observation, call.tool_call_id)
+        await self._note_tool_outcome(call, observation)
         return observation
 
     async def _execute_scheduled_call(
@@ -1622,6 +1674,13 @@ class AgentRunner:
                         terminal_reason="user_cancelled",
                         summary="Run cancelled by user while waiting for the model.",
                     )
+                pending_loop_hint = getattr(self, "_pending_loop_hint", None)
+                if pending_loop_hint is not None:
+                    for index, item in enumerate(self._state.messages):
+                        if item is pending_loop_hint:
+                            del self._state.messages[index]
+                            break
+                    self._pending_loop_hint = None
                 self._record_model_usage("primary", self.model, turn.usage)
                 await self._record_provider_cache_trace("primary", self.model)
                 if error := self._token_budget_error():

@@ -28,6 +28,7 @@ from looplane.models import (
     ScriptedModel,
     WorkersAIModel,
     _http_error,
+    _parse_arguments,
     _retry_after,
 )
 from looplane.prompts import PromptSection, render_prompt_sections
@@ -1148,3 +1149,158 @@ async def test_openai_compatible_missing_choices_are_classified_as_retryable() -
 
     assert caught.value.kind is ProviderErrorKind.RETRYABLE
     assert caught.value.retryable is True
+
+
+@pytest.mark.parametrize("value", ["", "   ", None])
+def test_parse_arguments_empty_is_empty_object(value: Any) -> None:
+    assert _parse_arguments(value, provider_name="test") == {}
+
+
+@pytest.mark.asyncio
+async def test_responses_invalid_arguments_coerce_per_call() -> None:
+    payload = {
+        "id": "resp-bad-args",
+        "status": "completed",
+        "output": [
+            {
+                "type": "function_call",
+                "call_id": "call-bad",
+                "name": "read_file",
+                "arguments": "not json{",
+            },
+            {
+                "type": "function_call",
+                "call_id": "call-good",
+                "name": "read_file",
+                "arguments": json.dumps({"path": "src/example.py"}),
+            },
+        ],
+        "usage": {"input_tokens": 11, "output_tokens": 7},
+    }
+    client = make_json_client(payload)
+    model = ResponsesModel(
+        model="fake",
+        api_key="test",
+        client=client,
+        supports_tool_calling=True,
+    )
+
+    try:
+        turn = await model.complete(MESSAGES, (TOOL,))
+    finally:
+        await client.aclose()
+
+    assert [call.tool_call_id for call in turn.tool_calls] == ["call-bad", "call-good"]
+    assert turn.tool_calls[0].arguments == {}
+    assert turn.tool_calls[1].arguments == {"path": "src/example.py"}
+    assert turn.finish_reason == "tool_calls"
+
+
+@pytest.mark.asyncio
+async def test_responses_tool_calls_are_capped_at_32_per_response() -> None:
+    payload = {
+        "id": "resp-many-calls",
+        "status": "completed",
+        "output": [
+            {
+                "type": "function_call",
+                "call_id": f"call-{index}",
+                "name": "read_file",
+                "arguments": "{}",
+            }
+            for index in range(40)
+        ],
+        "usage": {"input_tokens": 11, "output_tokens": 7},
+    }
+    client = make_json_client(payload)
+    model = ResponsesModel(
+        model="fake",
+        api_key="test",
+        client=client,
+        supports_tool_calling=True,
+    )
+
+    try:
+        turn = await model.complete(MESSAGES, (TOOL,))
+    finally:
+        await client.aclose()
+
+    assert len(turn.tool_calls) == 32
+    assert turn.tool_calls[-1].tool_call_id == "call-31"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reasoning_field", "reasoning_text"),
+    [("reasoning_content", "deep thought"), ("reasoning", "alt thought")],
+)
+async def test_openai_reasoning_field_aliased_as_content_fallback(
+    reasoning_field: str, reasoning_text: str
+) -> None:
+    message = SimpleNamespace(content=None, tool_calls=None, **{reasoning_field: reasoning_text})
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=message, finish_reason="stop")],
+        usage=None,
+    )
+    completions = FakeCompletions(response)
+    client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    model = OpenAICompatibleModel(model="fake-model", client=client, supports_tool_calling=True)
+
+    turn = await model.complete(MESSAGES, (TOOL,))
+
+    assert turn.content == reasoning_text
+    assert turn.tool_calls == ()
+
+
+@pytest.mark.asyncio
+async def test_openai_tool_call_missing_id_and_flattened_shape_tolerated() -> None:
+    response = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(
+                    content="Checking.",
+                    tool_calls=[
+                        SimpleNamespace(
+                            id=None,
+                            function=None,
+                            name="read_file",
+                            arguments=json.dumps({"path": "src/x.py"}),
+                        )
+                    ],
+                ),
+                finish_reason="tool_calls",
+            )
+        ],
+        usage=None,
+    )
+    completions = FakeCompletions(response)
+    client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    model = OpenAICompatibleModel(model="fake-model", client=client, supports_tool_calling=True)
+
+    turn = await model.complete(MESSAGES, (TOOL,))
+
+    assert len(turn.tool_calls) == 1
+    assert turn.tool_calls[0].name == "read_file"
+    assert turn.tool_calls[0].arguments == {"path": "src/x.py"}
+    assert turn.tool_calls[0].tool_call_id
+    assert turn.tool_calls[0].tool_call_id != "None"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_thinking_block_aliased_as_content_fallback() -> None:
+    payload = {
+        "content": [{"type": "thinking", "thinking": "deep thought"}],
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+    client = make_json_client(payload)
+    model = AnthropicModel(
+        model="fake-model", api_key="test", client=client, supports_tool_calling=True
+    )
+
+    try:
+        turn = await model.complete(MESSAGES, (TOOL,))
+    finally:
+        await client.aclose()
+
+    assert turn.content == "deep thought"
+    assert turn.tool_calls == ()

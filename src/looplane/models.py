@@ -332,7 +332,11 @@ def _repair_json(text: str) -> str:
 def _parse_arguments(value: Any, *, provider_name: str) -> dict[str, Any]:
     if isinstance(value, dict):
         return value
+    if value is None:
+        return {}
     if isinstance(value, str):
+        if not value.strip():
+            return {}
         for attempt, text in enumerate((value, _repair_json(value))):
             try:
                 parsed = json.loads(text)
@@ -354,6 +358,74 @@ def _parse_arguments(value: Any, *, provider_name: str) -> dict[str, Any]:
         type(value).__name__,
     )
     return {}
+
+
+_MAX_TOOL_CALLS_PER_RESPONSE = 32
+
+
+def _cap_tool_calls(calls: Sequence[ToolCall]) -> tuple[ToolCall, ...]:
+    """Truncate a response's tool calls to the wire-compat per-response cap."""
+
+    capped = tuple(calls[:_MAX_TOOL_CALLS_PER_RESPONSE])
+    if len(calls) > len(capped):
+        _log.warning(
+            "truncating tool calls from %d to %d per response",
+            len(calls),
+            len(capped),
+        )
+    return capped
+
+
+def _delta_field(value: Any, key: str) -> Any:
+    """Read ``key`` from a mapping delta or an SDK-style attribute object."""
+
+    if isinstance(value, Mapping):
+        return value.get(key)
+    return getattr(value, key, None)
+
+
+def _reasoning_text(value: Any) -> str | None:
+    """Reasoning text from a delta/message, accepting either wire spelling.
+
+    Compatible gateways variously expose reasoning as ``reasoning_content``
+    (DeepSeek-style) or ``reasoning``; accept both, preferring the former.
+    """
+
+    for key in ("reasoning_content", "reasoning"):
+        text = _delta_field(value, key)
+        if isinstance(text, str) and text:
+            return text
+    return None
+
+
+def _openai_message_tool_calls(message: Any, *, provider_name: str) -> tuple[ToolCall, ...]:
+    """Extract tool calls from a non-streaming message tolerantly.
+
+    Accepts SDK-style objects or plain mappings, flattened or ``function``-
+    nested shapes, and missing/``None`` ids (a fresh id is generated) instead
+    of failing the whole turn on one malformed entry.
+    """
+
+    raw_calls = _delta_field(message, "tool_calls") or ()
+    calls: list[ToolCall] = []
+    for raw_call in raw_calls:
+        function = _delta_field(raw_call, "function")
+        name = _delta_field(function, "name") or _delta_field(raw_call, "name")
+        if not isinstance(name, str) or not name:
+            _log.warning("%s: dropping nameless tool call", provider_name)
+            continue
+        raw_arguments = _delta_field(function, "arguments")
+        if raw_arguments is None:
+            raw_arguments = _delta_field(raw_call, "arguments")
+        kwargs: dict[str, Any] = {
+            "name": name,
+            "arguments": _parse_arguments(raw_arguments, provider_name=provider_name),
+        }
+        call_id = _delta_field(raw_call, "id") or _delta_field(raw_call, "tool_call_id")
+        if isinstance(call_id, str) and call_id:
+            kwargs["tool_call_id"] = call_id
+        calls.append(ToolCall(**kwargs))
+    return _cap_tool_calls(calls)
 
 
 def _observation_content(observation: ToolObservation) -> str:
@@ -744,19 +816,11 @@ class OpenAICompatibleModel:
 
         # Extract tool calls — either from in-band XML parsing or native provider response.
         if inband_tools and message.content:
-            calls = tuple(self._dialect.parse_tool_calls(message.content, inband_tools))
-        else:
-            calls = tuple(
-                ToolCall(
-                    tool_call_id=call.id,
-                    name=call.function.name,
-                    arguments=_parse_arguments(
-                        call.function.arguments,
-                        provider_name=self.provider_name,
-                    ),
-                )
-                for call in (message.tool_calls or ())
+            calls = _cap_tool_calls(
+                tuple(self._dialect.parse_tool_calls(message.content, inband_tools))
             )
+        else:
+            calls = _openai_message_tool_calls(message, provider_name=self.provider_name)
 
         raw_usage = getattr(response, "usage", None)
         details = getattr(raw_usage, "prompt_tokens_details", None)
@@ -771,8 +835,11 @@ class OpenAICompatibleModel:
         finish_reason = getattr(choice, "finish_reason", None)
         if inband_tools and calls:
             finish_reason = "tool_calls"
+        content = message.content
+        if not content:
+            content = _reasoning_text(message) or content
         return ModelTurn(
-            content=message.content,
+            content=content,
             tool_calls=calls,
             usage=usage,
             finish_reason=finish_reason,
@@ -865,6 +932,7 @@ class ResponsesModel(_HttpModel):
             payload=payload,
         )
         text_parts: list[str] = []
+        reasoning_parts: list[str] = []
         calls: list[ToolCall] = []
         for item in body.get("output", ()):
             if not isinstance(item, dict):
@@ -875,10 +943,22 @@ class ResponsesModel(_HttpModel):
                         text = content.get("text")
                         if isinstance(text, str):
                             text_parts.append(text)
+            elif item.get("type") == "reasoning":
+                for key in ("content", "summary"):
+                    for part in item.get(key, ()) or ():
+                        if isinstance(part, dict):
+                            text = part.get("text")
+                            if isinstance(text, str):
+                                reasoning_parts.append(text)
             elif item.get("type") == "function_call":
-                calls.append(_responses_tool_call(item))
+                call = _responses_tool_call(item)
+                if call is not None:
+                    calls.append(call)
+        capped_calls = _cap_tool_calls(calls)
         content = "".join(text_parts) or None
-        if content is None and not calls:
+        if content is None and not capped_calls:
+            content = "".join(reasoning_parts) or None
+        if content is None and not capped_calls:
             raise ProviderError(
                 "responses API output contained no assistant output",
                 kind=ProviderErrorKind.PROVIDER,
@@ -889,14 +969,14 @@ class ResponsesModel(_HttpModel):
         output_details = raw_usage.get("output_tokens_details", {})
         finish_reason = (
             "tool_calls"
-            if calls
+            if capped_calls
             else "length"
             if (body.get("incomplete_details") or {}).get("reason") == "max_output_tokens"
             else "stop"
         )
         return ModelTurn(
             content=content,
-            tool_calls=tuple(calls),
+            tool_calls=capped_calls,
             usage=Usage(
                 input_tokens=int(raw_usage.get("input_tokens", 0) or 0),
                 output_tokens=int(raw_usage.get("output_tokens", 0) or 0),
@@ -973,28 +1053,32 @@ def _responses_tools(tools: Sequence[ToolDefinition]) -> list[dict[str, Any]]:
     ]
 
 
-def _responses_tool_call(item: Mapping[str, Any]) -> ToolCall:
-    arguments = item.get("arguments", "{}")
-    if isinstance(arguments, str):
-        try:
-            arguments = json.loads(arguments)
-        except json.JSONDecodeError as exc:
-            raise ProviderError(
-                "responses API returned malformed tool arguments",
-                kind=ProviderErrorKind.PROVIDER,
-                provider_name="openai-responses",
-            ) from exc
-    if not isinstance(arguments, dict):
-        raise ProviderError(
-            "responses API returned non-object tool arguments",
-            kind=ProviderErrorKind.PROVIDER,
+def _responses_tool_call(item: Mapping[str, Any]) -> ToolCall | None:
+    """Parse one Responses function-call item tolerantly.
+
+    Malformed or non-object arguments coerce to ``{}`` for this call only
+    (mirroring :func:`_parse_arguments` in the other dialects) instead of
+    failing the whole turn; nameless items are dropped. A missing
+    ``call_id``/``id`` falls back to a generated id rather than ``"None"``.
+    """
+
+    name = item.get("name")
+    if not isinstance(name, str) or not name:
+        _log.warning("openai-responses: dropping nameless function call")
+        return None
+    kwargs: dict[str, Any] = {
+        "name": name,
+        "arguments": _parse_arguments(
+            item.get("arguments", "{}"),
             provider_name="openai-responses",
-        )
-    return ToolCall(
-        tool_call_id=str(item.get("call_id") or item.get("id")),
-        name=str(item["name"]),
-        arguments=arguments,
-    )
+        ),
+    }
+    call_id = item.get("call_id") or item.get("id")
+    if isinstance(call_id, str) and call_id:
+        kwargs["tool_call_id"] = call_id
+    elif call_id is not None:
+        kwargs["tool_call_id"] = str(call_id)
+    return ToolCall(**kwargs)
 
 
 class AnthropicModel(_HttpModel):
@@ -1079,18 +1163,34 @@ class AnthropicModel(_HttpModel):
         )
         blocks = body.get("content", [])
         text = "".join(block.get("text", "") for block in blocks if block.get("type") == "text")
-        calls = tuple(
-            ToolCall(
-                tool_call_id=str(block["id"]),
-                name=str(block["name"]),
-                arguments=_parse_arguments(
+        anthropic_calls: list[ToolCall] = []
+        for block in blocks:
+            if block.get("type") != "tool_use":
+                continue
+            name = block.get("name")
+            if not isinstance(name, str) or not name:
+                _log.warning("%s: dropping nameless tool_use block", self.provider_name)
+                continue
+            kwargs: dict[str, Any] = {
+                "name": name,
+                "arguments": _parse_arguments(
                     block.get("input", {}),
                     provider_name=self.provider_name,
                 ),
+            }
+            block_id = block.get("id")
+            if isinstance(block_id, str) and block_id:
+                kwargs["tool_call_id"] = block_id
+            elif block_id is not None:
+                kwargs["tool_call_id"] = str(block_id)
+            anthropic_calls.append(ToolCall(**kwargs))
+        calls = _cap_tool_calls(anthropic_calls)
+        if not text and not calls:
+            text = "".join(
+                block.get("thinking") or block.get("text") or ""
+                for block in blocks
+                if block.get("type") == "thinking"
             )
-            for block in blocks
-            if block.get("type") == "tool_use"
-        )
         raw_usage = body.get("usage") or {}
         cached_read = raw_usage.get("cache_read_input_tokens", 0)
         cached_created = raw_usage.get("cache_creation_input_tokens", 0)
@@ -1261,7 +1361,7 @@ class GeminiModel(_HttpModel):
         output_tokens = raw_usage.get("candidatesTokenCount", 0) + reasoning_tokens
         return ModelTurn(
             content=text or None,
-            tool_calls=tuple(calls),
+            tool_calls=_cap_tool_calls(calls),
             usage=Usage(
                 input_tokens=raw_usage.get("promptTokenCount", 0),
                 output_tokens=output_tokens,
@@ -1385,7 +1485,9 @@ class WorkersAIModel(_HttpModel):
                 kind=ProviderErrorKind.PROVIDER,
                 provider_name=self.provider_name,
             )
-        calls = tuple(_workers_tool_call(call) for call in (result.get("tool_calls") or ()))
+        calls = _cap_tool_calls(
+            tuple(_workers_tool_call(call) for call in (result.get("tool_calls") or ()))
+        )
         raw_usage = result.get("usage") or body.get("usage") or {}
         content = result.get("response") or result.get("text")
         return ModelTurn(
