@@ -1892,6 +1892,77 @@ async def test_approval_preview_scroll_keys_work_while_choices_keep_focus(
         assert choices.has_focus
 
 
+async def test_mcp_approval_always_allow_server_persists_rule_and_skips_later_prompts(
+    tmp_path: Path,
+) -> None:
+    import asyncio as _asyncio
+    import json as _json
+    import os as _os
+
+    from looplane.runtime_semantics import PermissionMode
+    from looplane.terminal.approvals import TextualApprovalPolicy
+
+    app = looplaneApp(
+        repository=tmp_path,
+        config=CliConfig(runtime="looplane-agent", provider="ollama"),
+        runner_factory=lambda *_: (FakeRunner(), FakeModel()),
+        providers=(("ollama", "Ollama local"),),
+    )
+    request = ApprovalRequest(
+        run_id="mcp-always",
+        action_id="mcp-call",
+        effect=ToolEffect.EXECUTE,
+        reason=ApprovalReason.MODEL_TOOL,
+        preview='{"query": "x"}',
+        tool_call=ToolCall(name="mcp__ground__web_search", arguments={"query": "x"}),
+    )
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        pending = _asyncio.ensure_future(app.request_approval(request))
+        await _wait_until(lambda: bool(app.query(InlineApprovalBlock)))
+        block = app.query_one(InlineApprovalBlock)
+        labels = [label for _id, label in block._choices()]
+        assert labels == [
+            "Allow once",
+            "Allow for this session",
+            "Always allow web_search",
+            "Always allow every ground tool",
+            "Deny this action",
+            "Cancel run",
+        ]
+        block.query_one(".approval-choices", OptionList).focus()
+        await pilot.pause()
+        await pilot.press("4")
+        assert await pending is ApprovalDecision.ALLOW_ONCE
+        assert app.config.allow_rules == ("mcp__ground",)
+
+        asked: list[ApprovalRequest] = []
+
+        async def _ask(req: ApprovalRequest) -> ApprovalDecision:
+            asked.append(req)
+            return ApprovalDecision.DENY
+
+        policy = TextualApprovalPolicy(_ask, set(), always_allowed=app._mcp_tool_always_allowed)
+        later = request.model_copy(
+            update={"tool_call": ToolCall(name="mcp__ground__fetch", arguments={})}
+        )
+        assert await policy.decide(later) is ApprovalDecision.ALLOW_ONCE
+        other = request.model_copy(
+            update={"tool_call": ToolCall(name="mcp__other__fetch", arguments={})}
+        )
+        assert await policy.decide(other) is ApprovalDecision.DENY
+        read_only = TextualApprovalPolicy(
+            _ask,
+            set(),
+            permission_mode=lambda: PermissionMode.READ_ONLY,
+            always_allowed=app._mcp_tool_always_allowed,
+        )
+        assert await read_only.decide(later) is ApprovalDecision.DENY
+
+    saved = _json.loads(Path(_os.environ["LOOPLANE_CONFIG"]).read_text())
+    assert saved["allow_rules"] == ["mcp__ground"]
+
+
 async def test_blank_approval_preview_is_actionable_and_defaults_to_deny(
     tmp_path: Path,
 ) -> None:

@@ -3116,6 +3116,7 @@ class looplaneApp(App[RunResult | None]):
                     lambda request: self._request_bound_approval(request, token),
                     self._approval_session_grants,
                     permission_mode=lambda: self._permission_mode,
+                    always_allowed=self._mcp_tool_always_allowed,
                 ),
                 TextualEventSink(self._binding, generation),
             )
@@ -3648,13 +3649,47 @@ class looplaneApp(App[RunResult | None]):
         transcript.scroll_end(animate=False)
         block.query_one(".approval-choices", OptionList).focus()
         try:
-            return await block.decision
+            decision = await block.decision
+            if block.remember is not None and decision is ApprovalDecision.ALLOW_ONCE:
+                await self._remember_allow_rule(block.remember)
+            return decision
         finally:
             self._binding.forget_approval(block.decision)
             if block.is_mounted:
                 await block.remove()
             if self._binding.current(token):
                 self._focus_composer_if_available()
+
+    def _mcp_tool_always_allowed(self, tool_name: str) -> bool:
+        from looplane.permissions import AllowRule
+
+        for spec in self.config.allow_rules:
+            if not spec.startswith("mcp__"):
+                continue
+            try:
+                rule = AllowRule.parse(spec)
+            except ValueError:
+                continue
+            if rule.kind == "tool" and rule.matches(tool_name, ()):
+                return True
+        return False
+
+    async def _remember_allow_rule(self, spec: str) -> None:
+        """Persist an "always allow" MCP choice as a user allow rule."""
+
+        if spec in self.config.allow_rules:
+            return
+        previous_config = self.config
+        self.config = self.config.model_copy(
+            update={"allow_rules": (*self.config.allow_rules, spec)}
+        )
+        try:
+            await self._persist_default_config()
+        except Exception as exc:  # noqa: BLE001 - keep the run going, report the failure
+            self.config = previous_config
+            self.query_one("#status", Static).update(f"Could not save allow rule: {exc}")
+            return
+        self._write_timeline("Always allowed", f"{spec} · saved to allow_rules")
 
     def _request_interrupt(self) -> None:
         """Cooperatively interrupt the active turn. This never exits looplane."""
