@@ -1613,6 +1613,15 @@ class looplaneApp(App[RunResult | None]):
             return
         if requested.startswith(_MCP_IMPORT_PREFIX):
             self._apply_mcp_setup("import", [requested.removeprefix(_MCP_IMPORT_PREFIX)])
+        elif tokens == ["hide-hint"]:
+            from looplane.mcp_setup import dismiss_setup_hint
+
+            try:
+                dismiss_setup_hint(self.repository)
+            except OSError as exc:
+                self.query_one("#status", Static).update(f"MCP: could not save: {exc}")
+                return
+            self.query_one("#status", Static).update("MCP startup hint hidden for this repository")
         elif tokens[:1] in (["add"], ["import"]):
             self._apply_mcp_setup(tokens[0], tokens[1:])
         else:
