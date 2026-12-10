@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 import shlex
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Self
@@ -49,6 +49,52 @@ class DangerousModeError(ValueError):
 DANGEROUS_AUTO_ALLOW_MAX_RANK = _TIER_RANK[ToolEffect.EXECUTE]
 # Remote writes leave the disposable workspace, so they keep a human prompt.
 DANGEROUS_STILL_ASK_TOOLS = frozenset({"publish_changes"})
+
+# Writes to these locations can run code later (git hooks, shell startup files,
+# MCP/agent configs) or grant the agent new permissions (``.looplane`` policy),
+# so they still ask even when dangerous mode or an allow rule would auto-approve.
+# Mirrors claude-code ``filesystem.ts#DANGEROUS_FILES``/``#DANGEROUS_DIRECTORIES``
+# plus codex ``PROTECTED_METADATA_PATH_NAMES``.
+PROTECTED_PATH_NAMES = (
+    ".git",
+    ".looplane",
+    ".claude",
+    ".codex",
+    ".agents",
+    ".vscode",
+    ".idea",
+    ".ssh",
+    ".aws",
+    ".mcp.json",
+    ".claude.json",
+    ".gitconfig",
+    ".gitmodules",
+    ".bashrc",
+    ".bash_profile",
+    ".zshrc",
+    ".zprofile",
+    ".zshenv",
+    ".profile",
+    ".envrc",
+    ".ripgreprc",
+)
+_PROTECTED_PATH_PATTERN = re.compile(
+    r"(?:^|[\s/'\"=:;&|<>(])("
+    + "|".join(re.escape(name) for name in PROTECTED_PATH_NAMES)
+    + r")(?=$|[\s/'\";&|<>)])",
+    re.IGNORECASE,
+)
+_PATCH_PATH_PATTERN = re.compile(
+    r"^(?:diff --git a/(\S+) b/(\S+)|(?:\+\+\+|---) (?:[ab]/)?(\S+))", re.M
+)
+
+
+def protected_path_in(text: str) -> str | None:
+    """Return the first protected path component mentioned in ``text``."""
+
+    match = _PROTECTED_PATH_PATTERN.search(text)
+    return match.group(1) if match else None
+
 
 _COMPOUND_SPLIT = re.compile(r"(?:\|\||&&|[;|])")
 _COMPOUND_OPERATORS = frozenset({"&&", "||", ";", "|"})
@@ -545,7 +591,13 @@ class DenyRule:
 
     def matches(self, tool_name: str, subjects: Sequence[str]) -> bool:
         if self.tool_name != tool_name:
-            return False
+            # ``mcp__server`` names every tool of that server (claude-code semantics).
+            return (
+                self.kind == "tool"
+                and self.tool_name.startswith("mcp__")
+                and self.tool_name.count("__") == 1
+                and tool_name.startswith(self.tool_name + "__")
+            )
         if self.kind == "tool":
             return True
         for subject in subjects:
@@ -715,10 +767,55 @@ class PermissionGuard:
     ) -> str:
         """Return an approval-visible policy reason for ASK-classified commands."""
 
+        reasons: list[str] = []
         classification = self.command_policy(request, subjects)
         if classification.action is CommandPolicyAction.ASK:
-            return classification.reason
-        return ""
+            reasons.append(classification.reason)
+        protected = self.protected_write_reason(request)
+        if protected is not None:
+            reasons.append(protected)
+        return "; ".join(reasons)
+
+    @classmethod
+    def protected_write_reason(cls, request: ApprovalRequest) -> str | None:
+        """Why this side effect touches a protected path, or None.
+
+        Best-effort text inspection in the spirit of claude-code's bypass-immune
+        safety check: shell commands that are not read-only and mention a
+        protected path, and file edits whose target is one.
+        """
+
+        if request.effect is ToolEffect.READ or request.tool_call is None:
+            return None
+        for text in cls._write_targets(request.tool_call.name, request.tool_call.arguments):
+            name = protected_path_in(text)
+            if name is not None:
+                return f"protected path: {name}"
+        return None
+
+    @classmethod
+    def _write_targets(cls, tool_name: str, arguments: Mapping[str, object]) -> list[str]:
+        targets: list[str] = []
+        if tool_name == "shell":
+            command = arguments.get("command")
+            if isinstance(command, str) and not is_read_only_command(command):
+                targets.append(command)
+        path = arguments.get("path")
+        if isinstance(path, str) and tool_name != "shell":
+            targets.append("/" + path)
+        patch = arguments.get("patch")
+        if isinstance(patch, str):
+            for match in _PATCH_PATH_PATTERN.finditer(patch):
+                targets.extend("/" + group for group in match.groups() if group)
+        steps = arguments.get("steps")
+        if tool_name == "tool_transaction" and isinstance(steps, Sequence):
+            for step in steps:
+                if not isinstance(step, Mapping):
+                    continue
+                step_args = step.get("args")
+                if isinstance(step_args, Mapping):
+                    targets.extend(cls._write_targets(str(step.get("op", "")), step_args))
+        return targets
 
     def pre_decision(
         self,
@@ -734,6 +831,10 @@ class PermissionGuard:
         reason = self.forbidden_reason(request, subjects)
         if reason is not None:
             return ApprovalDecision.DENY
+        # Protected-path writes always reach a human, ahead of allow rules and
+        # dangerous mode (claude-code permissions.ts step 1g ordering).
+        if self.protected_write_reason(request) is not None:
+            return None
         resolved = self.request_subjects(request) if subjects is None else tuple(subjects)
         tool_name = request.tool_call.name if request.tool_call is not None else ""
         for rule in self.allow_rules:
