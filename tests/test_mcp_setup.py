@@ -123,7 +123,10 @@ cwd = "."
         "bearerTokenEnvVar": "R_TOKEN",
     }
     assert found["oc"].payload == {"command": "uvx", "args": ["oc-mcp"], "env": {"A": "1"}}
-    assert "interpolation" in (found["oc-env"].skipped_reason or "")
+    assert found["oc-env"].payload == {
+        "url": "https://oc.example/mcp",
+        "headers": {"X-Key": "${OC_KEY}"},
+    }
 
 
 def test_import_writes_user_config_and_skips_existing(tmp_path: Path) -> None:
@@ -204,3 +207,75 @@ def test_cli_list_points_to_import_when_nothing_configured(tmp_path: Path) -> No
     listed = CliRunner().invoke(cli.app, ["mcp", "list", "--repo", str(tmp_path)])
     assert listed.exit_code == 0, listed.output
     assert "looplane mcp import docs" in listed.output
+
+
+def test_import_converts_codex_env_forwarding_and_keeps_env_references(tmp_path: Path) -> None:
+    _write_codex(
+        """
+[mcp_servers.notion]
+command = "npx"
+args = ["notion-mcp"]
+env = { NOTION_TOKEN = "${NOTION_TOKEN}" }
+
+[mcp_servers.pg]
+command = "node"
+env_vars = ["PGURL"]
+
+[mcp_servers.remote]
+url = "https://r.example/mcp"
+env_http_headers = { "X-Api-Key" = "R_KEY" }
+
+[mcp_servers.script]
+command = "bash"
+args = ["-lc", "TOKEN=${NOTION_TOKEN} exec npx notion"]
+"""
+    )
+    found = {server.name: server for server in discover_external_mcp_servers(tmp_path)}
+    assert found["notion"].payload == {
+        "command": "npx",
+        "args": ["notion-mcp"],
+        "env": {"NOTION_TOKEN": "${NOTION_TOKEN}"},
+    }
+    assert found["pg"].payload == {"command": "node", "env": {"PGURL": "${PGURL}"}}
+    assert found["remote"].payload == {
+        "url": "https://r.example/mcp",
+        "headers": {"X-Api-Key": "${R_KEY}"},
+    }
+    assert found["script"].payload == {
+        "command": "bash",
+        "args": ["-lc", "TOKEN=${NOTION_TOKEN} exec npx notion"],
+    }
+    _write_claude({"mcpServers": {"cl": {"command": "${BIN}", "args": []}}})
+    claude = {s.name: s for s in discover_external_mcp_servers(tmp_path, sources=("claude",))}
+    assert "command, args, or url" in (claude["cl"].skipped_reason or "")
+
+
+def test_env_references_expand_with_defaults_and_fail_loudly_when_unset() -> None:
+    from looplane.mcp_client import McpError, expand_env_references
+
+    env = {"TOKEN": "secret", "EMPTY": ""}
+    assert expand_env_references(
+        {"A": "Bearer ${TOKEN}", "B": "${MISSING:-fallback}", "C": "plain $TOKEN"},
+        server="s",
+        environ=env,
+    ) == {"A": "Bearer secret", "B": "fallback", "C": "plain $TOKEN"}
+    with pytest.raises(McpError, match="'MISSING' is not set"):
+        expand_env_references({"A": "${MISSING}"}, server="s", environ=env)
+    with pytest.raises(McpError, match="'EMPTY' is not set"):
+        expand_env_references({"A": "${EMPTY}"}, server="s", environ=env)
+
+
+def test_setup_hint_can_be_hidden_per_repository(tmp_path: Path, monkeypatch) -> None:
+    from looplane.mcp_setup import dismiss_setup_hint
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    _write_codex('[mcp_servers.docs]\ncommand = "npx"\n')
+    repo = tmp_path / "repo"
+    other = tmp_path / "other"
+    repo.mkdir()
+    other.mkdir()
+    assert "/mcp hide-hint" in (setup_hint(repo) or "")
+    dismiss_setup_hint(repo)
+    assert setup_hint(repo) is None
+    assert setup_hint(other) is not None
+    assert "looplane mcp import docs" in (setup_hint(repo, surface="cli") or "")

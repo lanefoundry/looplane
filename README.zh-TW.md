@@ -32,6 +32,9 @@ looplane 可當作互動式的日常 CLI 使用，同時保持有界、可稽核
 - 外部 runtime adapters 支援官方 Claude Code、官方 Codex CLI、OpenCode、Pi、OMP、OpenClaw、Hermes Agent，都在 disposable clones 內運行。
 - 儲存庫本地的 `.looplane/skills/*.md`、opt-in blocking hooks、plugin manifests、IDE/LSP snapshots，以及 `editors/vscode` 下的 VS Code bridge 雛形。
 - 原生 MCP client 支援 looplane 擁有的 OAuth grants 與 MCP tools/resources 的 approval 分類。
+  - `looplane mcp import [name...|--all]`（TUI：`/mcp import`）匯入在 Codex、Claude Code、OpenCode 已設定的 server；`looplane mcp add`／`/mcp add <name> <url>` 新增。兩者都會順便加入允許清單。
+  - `env` 與 `headers` 支援 `${VAR}`、`${VAR:-default}`（`command`、`args`、`url` 不展開）；變數未設定時該 server 直接失敗，不會送出空值。
+  - MCP 審批可選「Always allow <tool>」「Always allow every <server> tool」，存成 `mcp__server__tool`／`mcp__server` allow rule。宣告 `readOnlyHint` 的工具直接執行。
 - 程式化 subagent 派遣與原生有界 `dispatch_subagents` fan-out，適用於 general 與 coder 子工作空間。
 - 跨 session memory，提供 `save_memory` 與 `recall_memory` 工具、自動從對話萃取 memory，並透過 `agent/context.py` 組裝進 prompt。
 - 對話持久化、WebSocket attach（含多 tab 獨立 session、共享唯讀 workspace context、斷線 resume）、deterministic replay/fork helpers、SDK facade、session usage summaries、cost estimates 與 OpenTelemetry GenAI export。
@@ -273,6 +276,7 @@ looplane 的預設本地邊界是 disposable Git workspace 加上 Python policy 
 
 - **Deny rules 是權威層。** `--deny-tool` 規則（如 `--deny-tool 'shell(rm *)'`）、critical command floor（`rm -rf /`、`curl … | sh` 等）與 timeout-deny 的可疑指令在 auto-approve 分支之前被評估，無法被覆蓋。
 - **推送到遠端仍需核准。** `publish_changes` 會寫到 disposable workspace 之外，一律詢問。
+- **保護路徑仍需核准。** 透過改檔工具或 shell 指令寫入 `.git/`、`.looplane/`、`.claude/`、`.codex/`、`.vscode/`、`.mcp.json`、shell 啟動檔（`.bashrc`、`.zshrc` 等）、`.gitconfig`、`.envrc` 等位置時一律詢問，即使有 allow rule 也一樣。這是盡力而為的文字檢查，不是 sandbox。
 - **Root/sudo 直接拒絕。** 以 root 身份執行 `--dangerous` 會直接退出，除非在 sandbox 內（`LOOPLANE_SANDBOX=1`）。
 
 與 `--dangerous` 無關：只由已知唯讀程式（`ls`、`cat`、`head`、`rg`、`git status/log/diff` 等）組成的 shell 指令，即使用 `;`、`&&`、`|` 串接也不會詢問。

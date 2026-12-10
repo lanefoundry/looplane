@@ -585,3 +585,56 @@ def test_plan_dangerous_mode_entry_allows_root_inside_sandbox() -> None:
         sandboxed=True,
     )
     assert outcome == "granted"
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "protected"),
+    (
+        ("shell", {"command": "echo x > .git/hooks/pre-commit"}, ".git"),
+        ("shell", {"command": 'python -c \'open(".git/hooks/x", "w")\''}, ".git"),
+        ("shell", {"command": "echo 'alias ls=rm' >> ~/.zshrc"}, ".zshrc"),
+        ("shell", {"command": "cp evil.json .mcp.json"}, ".mcp.json"),
+        ("create_file", {"path": ".looplane/policy.json", "content": "{}"}, ".looplane"),
+        ("replace_text", {"path": "pkg/.vscode/tasks.json", "old_text": "a"}, ".vscode"),
+        (
+            "apply_patch",
+            {"patch": "diff --git a/.envrc b/.envrc\n--- a/.envrc\n+++ b/.envrc\n@@ -1 +1 @@\n"},
+            ".envrc",
+        ),
+    ),
+)
+def test_protected_path_writes_still_ask_in_dangerous_mode_and_over_allow_rules(
+    tool: str, arguments: dict[str, object], protected: str
+) -> None:
+    request = tool_request(tool, arguments)
+    dangerous = PermissionGuard(mode=ApprovalMode.DANGEROUS, allow_rules=(AllowRule.parse(tool),))
+    assert dangerous.pre_decision(request) is None
+    assert f"protected path: {protected}" in dangerous.approval_policy_reason(request)
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    (
+        ("shell", {"command": "echo node_modules >> .gitignore"}),
+        ("shell", {"command": "cat .git/config | head"}),
+        ("shell", {"command": "pytest tests/test_git.py"}),
+        ("create_file", {"path": "src/a.py", "content": "see .git/ and .mcp.json"}),
+    ),
+)
+def test_unprotected_writes_keep_dangerous_auto_allow(
+    tool: str, arguments: dict[str, object]
+) -> None:
+    request = tool_request(tool, arguments)
+    guard = PermissionGuard(mode=ApprovalMode.DANGEROUS)
+    assert guard.protected_write_reason(request) is None
+    assert guard.pre_decision(request) is ApprovalDecision.ALLOW_ONCE
+
+
+def test_mcp_server_rule_names_every_tool_of_that_server() -> None:
+    server = AllowRule.parse("mcp__ground")
+    assert server.matches("mcp__ground__web_search", ())
+    assert not server.matches("mcp__groundlane__web_search", ())
+    assert not AllowRule.parse("mcp__ground__web_search").matches("mcp__ground__other", ())
+    deny = PermissionGuard(deny_rules=(DenyRule.parse("mcp__ground"),))
+    request = tool_request("mcp__ground__web_search", {"query": "x"})
+    assert deny.pre_decision(request) is ApprovalDecision.DENY

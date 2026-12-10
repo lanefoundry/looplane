@@ -38,6 +38,7 @@ _BEARER_ENV_REFERENCE = re.compile(
     r"\{env:([A-Za-z_][A-Za-z0-9_]*)\})$"
 )
 _INTERPOLATION_MARKERS = ("${", "{env:", "{file:")
+_OPENCODE_ENV_REFERENCE = re.compile(r"\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 class McpSetupError(ValueError):
@@ -280,6 +281,7 @@ def _finish(
     *,
     skipped: str | None = None,
     notes: Sequence[str] = (),
+    interpolates_everywhere: bool = True,
 ) -> ExternalMcpServer:
     if payload is not None and skipped is None:
         headers = payload.get("headers")
@@ -289,8 +291,23 @@ def _finish(
                 payload["bearerTokenEnvVar"] = bearer
             if not headers:
                 payload.pop("headers")
-        if _has_interpolation(payload):
-            skipped = "uses ${VAR}/{env:VAR} interpolation looplane does not expand"
+        # looplane expands ${VAR} in env and headers at spawn time; OpenCode's
+        # {env:VAR} is rewritten to that form. Anywhere else stays unsupported.
+        for key in ("env", "headers"):
+            values = payload.get(key)
+            if isinstance(values, dict):
+                payload[key] = {
+                    item_key: _OPENCODE_ENV_REFERENCE.sub(r"${\1}", item)
+                    for item_key, item in values.items()
+                }
+        expandable = {key: payload[key] for key in ("env", "headers") if key in payload}
+        others = {key: value for key, value in payload.items() if key not in expandable}
+        # Codex never interpolates config, so a ``${..}`` in its args is shell
+        # syntax for the spawned command (e.g. ``bash -lc``) and copies verbatim.
+        if interpolates_everywhere and _has_interpolation(others):
+            skipped = "uses ${VAR} interpolation in command, args, or url"
+        elif any("{file:" in item for values in expandable.values() for item in values.values()):
+            skipped = "uses {file:...} substitution looplane does not support"
         else:
             try:
                 validate_server_payload(name, payload)
@@ -323,17 +340,13 @@ def _from_codex(path: Path) -> list[ExternalMcpServer]:
                 _finish(name, "codex", path, None, skipped="uses cwd, which looplane cannot set")
             )
             continue
-        if raw.get("env_http_headers"):
-            found.append(
-                _finish(name, "codex", path, None, skipped="uses env_http_headers (unsupported)")
-            )
-            continue
-        if raw.get("env_vars"):
-            notes.append("env_vars are not forwarded; add them with --env if needed")
         payload: dict[str, Any] = {}
         if raw.get("url"):
             payload["url"] = str(raw["url"])
             headers = _string_map(raw.get("http_headers"))
+            # Codex env_http_headers maps a header to the env var holding its value.
+            for header, variable in _string_map(raw.get("env_http_headers")).items():
+                headers.setdefault(header, f"${{{variable}}}")
             if headers:
                 payload["headers"] = headers
             if raw.get("bearer_token_env_var"):
@@ -344,12 +357,19 @@ def _from_codex(path: Path) -> list[ExternalMcpServer]:
             if isinstance(args, list) and args:
                 payload["args"] = [str(arg) for arg in args]
             env = _string_map(raw.get("env"))
+            # Codex env_vars forwards named variables from the parent environment.
+            forwarded = raw.get("env_vars")
+            if isinstance(forwarded, list):
+                for variable in forwarded:
+                    env.setdefault(str(variable), f"${{{variable}}}")
             if env:
                 payload["env"] = env
         else:
             found.append(_finish(name, "codex", path, None, skipped="no command or url"))
             continue
-        found.append(_finish(name, "codex", path, payload, notes=notes))
+        found.append(
+            _finish(name, "codex", path, payload, notes=notes, interpolates_everywhere=False)
+        )
     return found
 
 
@@ -522,9 +542,34 @@ def describe_candidate(server: ExternalMcpServer) -> str:
     return f"{server.name} · {server.source_label} · {transport}"
 
 
+def _hint_state_path() -> Path:
+    state_root = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
+    return state_root / "looplane" / "mcp-hint-dismissed.json"
+
+
+def _dismissed_hint_repositories() -> set[str]:
+    try:
+        data = json.loads(_hint_state_path().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return set()
+    return {str(item) for item in data} if isinstance(data, list) else set()
+
+
+def dismiss_setup_hint(repository: Path) -> None:
+    """Stop showing the startup MCP hint for this repository."""
+
+    dismissed = _dismissed_hint_repositories() | {str(repository.resolve())}
+    path = _hint_state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(sorted(dismissed), indent=2) + "\n", encoding="utf-8")
+
+
 def setup_hint(repository: Path, *, surface: str = "tui") -> str | None:
     """One line explaining why configured or discoverable MCP servers are not active."""
 
+    if surface == "tui" and str(repository.resolve()) in _dismissed_hint_repositories():
+        return None
+    hide = " · /mcp hide-hint to stop showing this" if surface == "tui" else ""
     try:
         entries = load_all_mcp_server_configs(repository)
     except McpError as exc:
@@ -538,7 +583,7 @@ def setup_hint(repository: Path, *, surface: str = "tui") -> str | None:
     if dormant:
         names = ", ".join(dormant)
         action = f"/mcp {dormant[0]}" if surface == "tui" else f"looplane mcp enable {dormant[0]}"
-        return f"MCP: {names} configured but not enabled · {action} to turn on"
+        return f"MCP: {names} configured but not enabled · {action} to turn on{hide}"
     if entries:
         return None
     candidates = importable_candidates(repository)
@@ -552,4 +597,4 @@ def setup_hint(repository: Path, *, surface: str = "tui") -> str | None:
         if surface == "tui"
         else f"looplane mcp import {candidates[0].name}"
     )
-    return f"MCP: found {names}{more} in {sources} · {action} to use it here"
+    return f"MCP: found {names}{more} in {sources} · {action} to use it here{hide}"

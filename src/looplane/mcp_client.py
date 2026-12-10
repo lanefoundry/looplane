@@ -378,6 +378,33 @@ class NativeMcpServerConfig(BaseModel):
         return self
 
 
+_ENV_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+
+
+def expand_env_references(
+    values: Mapping[str, str], *, server: str, environ: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """Expand ``${VAR}`` / ``${VAR:-default}`` in env or header values.
+
+    Only these two maps are expanded (never command, args, or url), and only
+    for servers the operator allowlisted. An unset variable without a default
+    raises instead of silently sending an empty secret.
+    """
+
+    source = os.environ if environ is None else environ
+
+    def substitute(match: re.Match[str]) -> str:
+        name, default = match.group(1), match.group(2)
+        value = source.get(name)
+        if value:
+            return value
+        if default is not None:
+            return default
+        raise McpError(f"MCP server {server!r}: environment variable {name!r} is not set")
+
+    return {key: _ENV_REFERENCE.sub(substitute, item) for key, item in values.items()}
+
+
 def allowlist_from_env(value: str | None = None) -> frozenset[str]:
     """Parse the native MCP server allowlist from ``LOOPLANE_MCP_ALLOWLIST``."""
 
@@ -810,7 +837,7 @@ class StdioMcpClient:
         if self.config.command is None:
             raise McpError(f"MCP server {self.config.name!r} has no stdio command")
         env = sanitized_subprocess_env(task_home=self.task_home)
-        env.update(self.config.env)
+        env.update(expand_env_references(self.config.env, server=self.config.name))
         try:
             self._process = subprocess.Popen(
                 (self.config.command, *self.config.args),
@@ -1071,7 +1098,7 @@ class HttpMcpClient(StdioMcpClient):
             "accept": "application/json, text/event-stream",
             "content-type": "application/json",
             "mcp-protocol-version": MCP_PROTOCOL_VERSION,
-            **self.config.headers,
+            **expand_env_references(self.config.headers, server=self.config.name),
         }
         if self._session_id is not None:
             headers["mcp-session-id"] = self._session_id

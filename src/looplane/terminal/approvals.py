@@ -21,6 +21,9 @@ from looplane.runtime_semantics import (
     decide_permission,
 )
 
+# Same as looplane.mcp_client.MCP_TOOL_PREFIX; not imported to keep httpx off TUI startup.
+_MCP_TOOL_PREFIX = "mcp__"
+
 
 class TextualApprovalPolicy:
     def __init__(
@@ -29,10 +32,12 @@ class TextualApprovalPolicy:
         session_grants: set[ProcessLocalGrant],
         *,
         permission_mode: Callable[[], PermissionMode] = lambda: PermissionMode.ASK,
+        always_allowed: Callable[[str], bool] = lambda _name: False,
     ) -> None:
         self._request_approval = request_approval
         self._permission_mode = permission_mode
         self._session_grants = session_grants
+        self._always_allowed = always_allowed
 
     @staticmethod
     def _grant_scope(request: ApprovalRequest) -> str | None:
@@ -57,6 +62,13 @@ class TextualApprovalPolicy:
         return None
 
     async def decide(self, request: ApprovalRequest) -> ApprovalDecision:
+        if (
+            request.tool_call is not None
+            and request.tool_call.name.startswith(_MCP_TOOL_PREFIX)
+            and PermissionMode(self._permission_mode()) is not PermissionMode.READ_ONLY
+            and self._always_allowed(request.tool_call.name)
+        ):
+            return ApprovalDecision.ALLOW_ONCE
         scope = self._grant_scope(request) or f"action:{request.action_id}"
         policy_decision = decide_permission(
             PermissionMode(self._permission_mode()),
@@ -284,7 +296,7 @@ class InlineApprovalChoices(OptionList):
             if isinstance(parent, InlineApprovalBlock):
                 parent.scroll_preview(event.key)
             return
-        if event.key in {"1", "2", "3", "4"}:
+        if event.key in {"1", "2", "3", "4", "5", "6"}:
             event.stop()
             event.prevent_default()
             parent = self.parent
@@ -310,6 +322,8 @@ class InlineApprovalBlock(Vertical):
         Binding("2", "choose_index(1)", "Choice 2", show=False),
         Binding("3", "choose_index(2)", "Choice 3", show=False),
         Binding("4", "choose_index(3)", "Choice 4", show=False),
+        Binding("5", "choose_index(4)", "Choice 5", show=False),
+        Binding("6", "choose_index(5)", "Choice 6", show=False),
     ]
     DEFAULT_CSS = """
     InlineApprovalBlock {
@@ -322,7 +336,7 @@ class InlineApprovalBlock(Vertical):
         overflow-y: auto;
     }
     InlineApprovalBlock OptionList {
-        height: auto; max-height: 4; margin-top: 1; padding: 0;
+        height: auto; max-height: 6; margin-top: 1; padding: 0;
         background: transparent; border: none; scrollbar-size: 0 0;
     }
     InlineApprovalBlock OptionList > .option-list--option { padding: 0 1; }
@@ -339,17 +353,47 @@ class InlineApprovalBlock(Vertical):
             {ApprovalDecision.CANCEL}
         )
         self.decision: asyncio.Future[ApprovalDecision] = asyncio.get_running_loop().create_future()
+        # Allow-rule spec the operator chose to remember (``mcp__srv__tool`` / ``mcp__srv``).
+        self.remember: str | None = None
+
+    def _always_choices(self) -> tuple[tuple[str, str], ...]:
+        """``(allow-rule spec, label)`` pairs offered for MCP tool calls."""
+
+        call = self.request.tool_call
+        if call is None or ApprovalDecision.ALLOW_ONCE not in self.available_decisions:
+            return ()
+        name = call.name
+        if not name.startswith(_MCP_TOOL_PREFIX):
+            return ()
+        server, separator, tool = name.removeprefix(_MCP_TOOL_PREFIX).partition("__")
+        if not separator or not server or not tool:
+            return ()
+        return (
+            (name, f"Always allow {tool}"),
+            (f"{_MCP_TOOL_PREFIX}{server}", f"Always allow every {server} tool"),
+        )
+
+    def _choices(self) -> tuple[tuple[str, str], ...]:
+        """``(option id, label)`` for every choice in display order."""
+
+        decisions = tuple(
+            (decision.value, ApprovalModal._DECISION_LABELS[decision])
+            for decision in self._ordered()
+        )
+        always = tuple((f"always:{spec}", label) for spec, label in self._always_choices())
+        return decisions[:2] + always + decisions[2:] if always else decisions
 
     def compose(self) -> ComposeResult:
         yield Label(self._question(), classes="title")
         yield ApprovalPreview(ApprovalModal._preview_text(self.request))
+        default = self._default().value
         yield InlineApprovalChoices(
             *(
                 Option(
-                    self._choice_prompt(index, decision, highlighted=decision == self._default()),
-                    id=decision.value,
+                    self._prompt(index, label, highlighted=option_id == default),
+                    id=option_id,
                 )
-                for index, decision in enumerate(self._ordered(), start=1)
+                for index, (option_id, label) in enumerate(self._choices(), start=1)
             ),
             classes="approval-choices",
             compact=True,
@@ -394,20 +438,27 @@ class InlineApprovalBlock(Vertical):
 
     @staticmethod
     def _choice_prompt(index: int, decision: ApprovalDecision, *, highlighted: bool) -> str:
+        return InlineApprovalBlock._prompt(
+            index, ApprovalModal._DECISION_LABELS[decision], highlighted=highlighted
+        )
+
+    @staticmethod
+    def _prompt(index: int, label: str, *, highlighted: bool) -> str:
         pointer = "›" if highlighted else " "
-        return f"{pointer} {index}  {ApprovalModal._DECISION_LABELS[decision]}"
+        return f"{pointer} {index}  {label}"
 
     def _sync_prompts(self, highlighted: int | None) -> None:
         choices = self.query_one(".approval-choices", OptionList)
-        for index, decision in enumerate(self._ordered()):
+        for index, (_option_id, label) in enumerate(self._choices()):
             choices.replace_option_prompt_at_index(
                 index,
-                self._choice_prompt(index + 1, decision, highlighted=index == highlighted),
+                self._prompt(index + 1, label, highlighted=index == highlighted),
             )
 
     def on_mount(self) -> None:
         choices = self.query_one(".approval-choices", OptionList)
-        choices.highlighted = self._ordered().index(self._default())
+        ids = [option_id for option_id, _label in self._choices()]
+        choices.highlighted = ids.index(self._default().value)
         self._sync_prompts(choices.highlighted)
         choices.focus()
 
@@ -418,16 +469,23 @@ class InlineApprovalBlock(Vertical):
     @on(OptionList.OptionSelected, ".approval-choices")
     def choose(self, event: OptionList.OptionSelected) -> None:
         if event.option.id is not None:
-            self.resolve(ApprovalDecision(event.option.id))
+            self._choose_id(event.option.id)
+
+    def _choose_id(self, option_id: str) -> None:
+        if option_id.startswith("always:"):
+            self.remember = option_id.removeprefix("always:")
+            self.resolve(ApprovalDecision.ALLOW_ONCE)
+        else:
+            self.resolve(ApprovalDecision(option_id))
 
     def resolve(self, decision: ApprovalDecision) -> None:
         if not self.decision.done():
             self.decision.set_result(decision)
 
     def action_choose_index(self, index: int) -> None:
-        decisions = self._ordered()
-        if 0 <= index < len(decisions):
-            self.resolve(decisions[index])
+        choices = self._choices()
+        if 0 <= index < len(choices):
+            self._choose_id(choices[index][0])
 
     def action_cancel(self) -> None:
         self.resolve(ApprovalDecision.CANCEL)

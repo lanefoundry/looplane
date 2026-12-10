@@ -554,7 +554,7 @@ class AgentRunner:
                 "subjects": list(guard_subjects),
             },
         )
-        if self.permission_guard is not None and effect is ToolEffect.EXECUTE:
+        if self.permission_guard is not None and effect is not ToolEffect.READ:
             policy_reason = self.permission_guard.approval_policy_reason(request, guard_subjects)
             request = request.model_copy(update={"policy_reason": policy_reason})
         # Deny-first guard: forbidden operations win even over session grants
