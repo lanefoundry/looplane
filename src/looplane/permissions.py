@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 import shlex
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -217,27 +218,104 @@ _READ_ONLY_GIT_SUBCOMMANDS = frozenset(
 _READ_ONLY_GIT_BRANCH_FLAGS = frozenset(
     {"-a", "-r", "-v", "-vv", "-l", "--all", "--remotes", "--list", "--verbose", "--show-current"}
 )
-_GIT_WRITE_FLAGS = (
+# Long options that write files or run helpers. GNU tools and git accept any
+# unambiguous prefix (``--outp`` == ``--output``), so these match by prefix.
+_GIT_UNSAFE_LONG_FLAGS = (
     "--output",
     "--ext-diff",
     "--textconv",
     "--filters",
     "--open-files-in-pager",
-    "-O",
+    "--show-signature",
+    "--paginate",
+    "--exec",
+    "--exec-path",
+    "--config-env",
+    "--upload-pack",
 )
+_RG_UNSAFE_LONG_FLAGS = ("--pre", "--hostname-bin", "--search-zip")
+_SORT_UNSAFE_LONG_FLAGS = ("--output", "--compress-program")
+_TREE_UNSAFE_LONG_FLAGS = ("--output",)
+_DATE_UNSAFE_LONG_FLAGS = ("--set",)
+_FILE_UNSAFE_LONG_FLAGS = ("--compile",)
 _FIND_WRITE_FLAGS = frozenset(
     {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls", "-fprint", "-fprint0", "-fprintf"}
 )
-_RG_EXEC_FLAGS = ("--pre", "--hostname-bin", "--search-zip", "-z")
+# Programs whose flags can run code or write files: an unquoted glob could
+# expand into such a flag through a crafted file name.
+_GLOB_SENSITIVE_PROGRAMS = frozenset({"date", "file", "find", "git", "rg", "sort", "tree"})
 _DEV_NULL_REDIRECT = re.compile(r"^[12]?>{1,2}/dev/null$")
 _REDIRECT_OPERATOR = re.compile(r"^[12]?>{1,2}$")
-# Substitution, process substitution, and raw newlines all run code the token
-# splitter cannot see, so their presence anywhere disqualifies a command.
-_UNSAFE_SHELL_TEXT = ("$(", "`", "<(", ">(", "\n", "\r")
 
 
 def _short_flag_cluster_has(token: str, letter: str) -> bool:
     return token.startswith("-") and not token.startswith("--") and letter in token[1:]
+
+
+def _long_flag_hits(token: str, unsafe: Sequence[str]) -> bool:
+    """Whether ``token`` is, or abbreviates, one of the ``unsafe`` long options."""
+
+    name = token.split("=", 1)[0]
+    if not name.startswith("--") or name == "--":
+        return False
+    return any(flag.startswith(name) or name.startswith(flag) for flag in unsafe)
+
+
+def _unsafe_shell_syntax(command: str) -> bool:
+    """Quote-aware scan for syntax that changes the words after tokenizing.
+
+    Rejects command/process substitution, any parameter expansion (``$VAR``,
+    ``${..}``, ``$'..'``, ``$".."``) outside single quotes, unquoted brace
+    expansion, control characters, and non-ASCII whitespace/format
+    characters. Unquoted globs are reported separately via the return of
+    :func:`_has_unquoted_glob` because they only matter for some programs.
+    """
+
+    state = ""
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if (ord(char) < 32 and char != "\t") or ord(char) == 127:
+            return True
+        if ord(char) > 127 and (char.isspace() or unicodedata.category(char) in {"Cf", "Zs"}):
+            return True
+        if state == "'":
+            if char == "'":
+                state = ""
+        elif char == "\\":
+            index += 2
+            continue
+        elif char in "$`":
+            return True
+        elif state == '"':
+            if char == '"':
+                state = ""
+        elif char in "'\"":
+            state = char
+        elif char in "{}" or command.startswith(("<(", ">(", "=("), index):
+            return True
+        index += 1
+    return False
+
+
+def _has_unquoted_glob(command: str) -> bool:
+    state = ""
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if state:
+            if char == state:
+                state = ""
+            elif char == "\\" and state == '"':
+                index += 1
+        elif char == "\\":
+            index += 1
+        elif char in "'\"":
+            state = char
+        elif char in "*?[":
+            return True
+        index += 1
+    return False
 
 
 def _strip_null_redirects(tokens: Sequence[str]) -> list[str] | None:
@@ -270,22 +348,48 @@ def _read_only_segment(tokens: Sequence[str]) -> bool:
     if not tokens or "=" in tokens[0]:
         return False
     program, args = tokens[0], list(tokens[1:])
+    if program == "file":
+        return not any(
+            _short_flag_cluster_has(arg, "C") or _long_flag_hits(arg, _FILE_UNSAFE_LONG_FLAGS)
+            for arg in args
+        )
     if program in _READ_ONLY_PROGRAMS:
         return True
     if program == "find":
         return not any(arg in _FIND_WRITE_FLAGS for arg in args)
     if program == "rg":
-        return not any(arg.startswith(_RG_EXEC_FLAGS) for arg in args)
-    if program in {"sort", "tree"}:
         return not any(
-            _short_flag_cluster_has(arg, "o") or arg.startswith("--output") for arg in args
+            _short_flag_cluster_has(arg, "z") or _long_flag_hits(arg, _RG_UNSAFE_LONG_FLAGS)
+            for arg in args
+        )
+    if program == "sort":
+        return not any(
+            _short_flag_cluster_has(arg, "o") or _long_flag_hits(arg, _SORT_UNSAFE_LONG_FLAGS)
+            for arg in args
+        )
+    if program == "tree":
+        # ``-R`` with ``-H`` writes 00Tree.html files into every directory.
+        return not any(
+            _short_flag_cluster_has(arg, "o")
+            or _short_flag_cluster_has(arg, "R")
+            or _long_flag_hits(arg, _TREE_UNSAFE_LONG_FLAGS)
+            for arg in args
         )
     if program == "date":
-        return not any(_short_flag_cluster_has(arg, "s") or arg.startswith("--set") for arg in args)
+        return not any(
+            _short_flag_cluster_has(arg, "s") or _long_flag_hits(arg, _DATE_UNSAFE_LONG_FLAGS)
+            for arg in args
+        )
     if program == "git":
         if args[:1] == ["--no-pager"]:
             args = args[1:]
-        if not args or any(arg.startswith(_GIT_WRITE_FLAGS) for arg in args):
+        if not args or any(
+            _long_flag_hits(arg, _GIT_UNSAFE_LONG_FLAGS)
+            or arg.startswith("-O")
+            # ``%G?`` style pretty formats invoke gpg.
+            or "%G" in arg
+            for arg in args
+        ):
             return False
         subcommand, rest = args[0], args[1:]
         if subcommand in _READ_ONLY_GIT_SUBCOMMANDS:
@@ -308,7 +412,7 @@ def is_read_only_command(command: str) -> bool:
     Anything unparseable or outside the allowlist is treated as not read-only.
     """
 
-    if not command.strip() or any(marker in command for marker in _UNSAFE_SHELL_TEXT):
+    if not command.strip() or _unsafe_shell_syntax(command):
         return False
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
@@ -326,9 +430,12 @@ def is_read_only_command(command: str) -> bool:
             return False
         else:
             segments[-1].append(token)
+    globbed = _has_unquoted_glob(command)
     for segment in segments:
         cleaned = _strip_null_redirects(segment)
         if cleaned is None or not _read_only_segment(cleaned):
+            return False
+        if globbed and cleaned[0] in _GLOB_SENSITIVE_PROGRAMS:
             return False
     return True
 

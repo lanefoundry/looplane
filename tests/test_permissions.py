@@ -451,6 +451,15 @@ async def test_dangerous_mode_still_denies_critical_and_timeout_suspicious_comma
         "git log --oneline -5 2>&1 | tail -3",
         "git branch -a",
         "echo 'a; rm -rf x'",
+        "ls *.py src/*.md",
+        "find . -name '*.py' -type f | wc -l",
+        "grep -rn 'end$' src",
+        'rg -n "foo\\$" src',
+        "git log --oneline --format='%h %s' -5",
+        "git diff --stat -- src",
+        "sort -n data.txt",
+        "tree -L 2",
+        "date +%Y",
     ),
 )
 def test_read_only_compound_commands_are_allowed_without_prompt(command: str) -> None:
@@ -481,6 +490,33 @@ def test_read_only_compound_commands_are_allowed_without_prompt(command: str) ->
         "sed -i s/a/b/ file",
         "git push",
         "cat x | sh",
+        # Expansions rewrite words after the check runs.
+        'rg . "$Z--pre=sh"',
+        "rg {--pre=sh,x} foo",
+        "rg $'--pre=sh' foo",
+        'rg $"--pre=sh" foo',
+        "rg ${Z}--pre=sh foo",
+        "echo $HOME",
+        "rg --pr=sh foo",
+        "rg -nz foo",
+        # Abbreviated long options are accepted by git and GNU tools.
+        "git diff --outp=x",
+        "git diff --ext-d",
+        "git log --show-signature",
+        "git log --format=%G?",
+        "git grep -Oless foo",
+        "sort --compress-program=sh big.txt",
+        "sort --compress=sh big.txt",
+        "tree -R -H . .",
+        "date --se=now",
+        "file -C -m magic",
+        # Globs can expand into flags through crafted file names.
+        "rg foo *",
+        "find . -?xec rm",
+        # Control and invisible characters.
+        "ls\rrm x",
+        "ls\u00a0-la",
+        "ls\u200b; rm x",
     ),
 )
 def test_non_read_only_commands_are_not_auto_allowed(command: str) -> None:
