@@ -54,6 +54,7 @@ from looplane.prompts import (
     render_workspace_prompt_context,
 )
 from looplane.runtime_semantics import (
+    approx_message_tokens,
     history_summary_fallback_span,
     should_apply_history_summary_fallback,
     should_inject_workspace_context_reminder,
@@ -128,8 +129,9 @@ def plan_history_compaction(
     turns_since = None if at is None else max(0, len(messages) - at)
     if at is None and state.history_summary_fallback_applied:
         turns_since = 0
+    effective_tokens = max(usage.total_tokens, approx_message_tokens(messages))
     if not should_apply_history_summary_fallback(
-        total_tokens=usage.total_tokens,
+        total_tokens=effective_tokens,
         max_total_tokens=task.limits.max_total_tokens,
         message_count=len(messages),
         already_applied=state.history_summary_fallback_applied,
@@ -145,7 +147,7 @@ def plan_history_compaction(
     if end - start < 2:
         return None
     return HistoryCompaction(
-        start, end, len(messages), usage.total_tokens, task.limits.max_total_tokens
+        start, end, len(messages), effective_tokens, task.limits.max_total_tokens
     )
 
 

@@ -6,6 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from looplane.approvals import ToolEffect
+from looplane.contracts import InjectedContext, Message, ToolCall, ToolObservation
 from looplane.runtime_semantics import (
     TASK_STATE_ADAPTER,
     BackgroundTaskState,
@@ -22,7 +23,10 @@ from looplane.runtime_semantics import (
     QueuedTaskState,
     RuntimeCapabilities,
     TaskStatus,
+    approx_message_tokens,
+    context_window_status,
     decide_permission,
+    estimate_tokens_text,
     history_summary_fallback_span,
     input_cache_hit_rate,
     should_apply_history_summary_fallback,
@@ -428,3 +432,47 @@ def test_runtime_semantic_contracts_reject_unknown_provider_fields() -> None:
             context_window=100,
             provider_usage={"vendor": "opaque"},
         )
+
+
+def test_estimate_tokens_text_uses_utf8_bytes_divided_by_four_ceiling() -> None:
+    assert estimate_tokens_text("") == 0
+    assert estimate_tokens_text("abcd") == 1
+    assert estimate_tokens_text("abcde") == 2
+    assert estimate_tokens_text("éé") == 1  # 4 UTF-8 bytes
+    assert estimate_tokens_text("😀") == 1  # 4 UTF-8 bytes
+    assert estimate_tokens_text("😀x") == 2  # 5 UTF-8 bytes
+
+
+def test_approx_message_tokens_sums_item_contents_and_ignores_none() -> None:
+    messages = [
+        Message(role="user", content="abcd"),  # 1
+        Message(
+            role="assistant",
+            content=None,
+            tool_calls=(ToolCall(name="read_file", arguments={"path": "x"}),),
+        ),  # 0 (arguments are not content)
+        ToolObservation(tool_call_id="call-1", name="read_file", ok=True, content="abcdefgh"),  # 2
+        InjectedContext(source="test", content="abcdefghijkl"),  # 3
+    ]
+
+    assert approx_message_tokens(messages) == 6
+    assert approx_message_tokens([]) == 0
+
+
+def test_context_window_status_classifies_ok_pressure_and_exceeded() -> None:
+    assert context_window_status(estimated_tokens=84, context_window=100) == "ok"
+    assert context_window_status(estimated_tokens=85, context_window=100) == "pressure"
+    assert context_window_status(estimated_tokens=100, context_window=100) == "exceeded"
+    assert context_window_status(estimated_tokens=150, context_window=100) == "exceeded"
+    assert context_window_status(estimated_tokens=10_000, context_window=None) == "ok"
+    assert (
+        context_window_status(estimated_tokens=50, context_window=100, trigger_ratio=0.5)
+        == "pressure"
+    )
+
+    with pytest.raises(ValueError, match="trigger_ratio"):
+        context_window_status(estimated_tokens=1, context_window=100, trigger_ratio=0)
+    with pytest.raises(ValueError, match="negative"):
+        context_window_status(estimated_tokens=-1, context_window=100)
+    with pytest.raises(ValueError, match="positive"):
+        context_window_status(estimated_tokens=1, context_window=0)

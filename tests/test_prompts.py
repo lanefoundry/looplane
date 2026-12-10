@@ -141,6 +141,24 @@ def test_prompt_builder_renders_broader_context_sections() -> None:
     assert "[b1-runtime-context-v1]" in prompt
 
 
+def test_runtime_prompt_context_renders_iso_datetime_date_only() -> None:
+    from datetime import UTC, datetime
+
+    rendered = render_runtime_prompt_context(
+        {
+            "today": "2026-12-10T14:30:45Z",
+            "captured_at": datetime(2026, 12, 10, 9, 15, tzinfo=UTC),
+            "mode": "native_loop",
+        }
+    )
+
+    assert "today: 2026-12-10" in rendered
+    assert "captured_at: 2026-12-10" in rendered
+    assert "14:30:45" not in rendered
+    assert "09:15" not in rendered
+    assert "mode: native_loop" in rendered
+
+
 def test_subagent_planner_policy_is_versioned_and_actionable() -> None:
     prompt = render_subagent_planner_policy()
 

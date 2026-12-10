@@ -41,6 +41,23 @@ class ProjectSkill(ContractModel):
     pinned: bool = False
 
 
+_SETUP_HEADING_RE = re.compile(r"^#{1,6}\s+setup\b[^\n]*$", re.IGNORECASE | re.MULTILINE)
+_NEXT_HEADING_RE = re.compile(r"^#{1,6}\s+", re.MULTILINE)
+
+
+def skill_setup_hint(skill: ProjectSkill) -> str | None:
+    """First ``## Setup`` section of the skill body, flattened and capped at 500 chars."""
+
+    match = _SETUP_HEADING_RE.search(skill.body)
+    if match is None:
+        return None
+    rest = skill.body[match.end() :]
+    next_heading = _NEXT_HEADING_RE.search(rest)
+    section = rest[: next_heading.start()] if next_heading else rest
+    hint = " ".join(section.split())
+    return hint[:500].rstrip() or None
+
+
 def skill_unavailable_reason(skill: ProjectSkill) -> str | None:
     """Why ``skill`` cannot be invoked right now, or ``None`` when available."""
 
@@ -225,7 +242,12 @@ def render_skill_metadata(skills: Sequence[ProjectSkill]) -> str:
     for skill in skills:
         desc = f" - {skill.description}" if skill.description else ""
         reason = skill_unavailable_reason(skill)
-        suffix = f" (unavailable: {reason})" if reason else ""
+        suffix = ""
+        if reason:
+            hint = skill_setup_hint(skill)
+            suffix = (
+                f" (unavailable: {reason}; setup: {hint})" if hint else f" (unavailable: {reason})"
+            )
         lines.append(f"  - {skill.name}{desc}{suffix}")
     return "\n".join(lines)
 

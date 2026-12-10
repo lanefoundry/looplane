@@ -7,12 +7,14 @@ import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
 from looplane.agent import context, run_lifecycle
 from looplane.agent.checkpoints import RunPersistence, check_resume_identity, session_phase
 from looplane.agent.run_lifecycle import BoundedRunLifecycle
+from looplane.agent.runner import AgentRunner
 from looplane.agent.state import ActiveRunClock, ContextState, TurnState
 from looplane.contracts import (
     ConversationItem,
@@ -33,6 +35,7 @@ from looplane.prompts import (
     CONTEXT_SUMMARY_FALLBACK_VERSION,
     WORKSPACE_CONTEXT_REMINDER_VERSION,
 )
+from looplane.runtime_semantics import approx_message_tokens
 from looplane.session import SessionManifest, SessionPhase, SessionValidationError
 
 
@@ -293,6 +296,40 @@ def test_compaction_keeps_tool_observations_with_their_call(task: TaskContract) 
     assert plan.hook_payload()["compaction"]["source_message_count"] == 3
 
 
+def test_compaction_triggers_on_estimated_tokens_when_reported_usage_is_low(
+    task: TaskContract,
+) -> None:
+    messages: list[ConversationItem] = [
+        Message(role="system", content="system"),
+        Message(role="user", content="task"),
+        Message(role="assistant", content="x" * 4000),
+        Message(role="assistant", content="older"),
+        Message(role="assistant", content="first tail"),
+        Message(role="user", content="tail one"),
+        Message(role="assistant", content="tail two"),
+        Message(role="user", content="tail three"),
+    ]
+    usage = Usage(input_tokens=1, output_tokens=1)
+
+    plan = context.plan_history_compaction(task, ContextState(), messages, usage)
+
+    assert plan is not None
+    assert plan.total_tokens == approx_message_tokens(messages)
+    assert plan.total_tokens > usage.total_tokens
+    # Control: the same small reported usage does not trigger on tiny messages.
+    tiny: list[ConversationItem] = [
+        Message(role="system", content="s"),
+        Message(role="user", content="u"),
+        Message(role="assistant", content="a"),
+        Message(role="assistant", content="b"),
+        Message(role="assistant", content="c"),
+        Message(role="user", content="d"),
+        Message(role="assistant", content="e"),
+        Message(role="user", content="f"),
+    ]
+    assert context.plan_history_compaction(task, ContextState(), tiny, usage) is None
+
+
 async def test_lifecycle_cancellation_excludes_paused_time_and_releases_lease(
     persisted: tuple[RunPersistence, RecordingSink], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -371,3 +408,70 @@ async def test_resume_identity_allows_model_change(
     note = check_resume_identity(persistence.manifest, **identity)
     assert note is not None
     assert "changed" in note.lower()
+
+
+def _bare_runner() -> AgentRunner:
+    runner = object.__new__(AgentRunner)
+    runner._state = TurnState()
+    runner._event = AsyncMock()  # type: ignore[method-assign]
+    return runner
+
+
+def _outcome(call: ToolCall, *, ok: bool) -> ToolObservation:
+    return ToolObservation(
+        tool_call_id=call.tool_call_id,
+        name=call.name,
+        ok=ok,
+        content="done" if ok else "",
+        error=None if ok else "boom",
+    )
+
+
+async def test_loop_hint_injected_after_three_same_signature_failures() -> None:
+    runner = _bare_runner()
+    call = ToolCall(name="read_file", arguments={"path": "src/main.py"})
+
+    for _ in range(2):
+        await runner._note_tool_outcome(call, _outcome(call, ok=False))
+    assert getattr(runner, "_pending_loop_hint", None) is None
+
+    await runner._note_tool_outcome(call, _outcome(call, ok=False))
+
+    hint = runner._pending_loop_hint
+    assert isinstance(hint, InjectedContext)
+    assert hint.source == "loop_hint"
+    assert "read_file" in hint.content
+    assert "different" in hint.content.lower()
+    assert hint in runner._state.messages
+    runner._event.assert_awaited_once()
+    assert runner._event.await_args.args[0] == "tool.loop_hint_injected"
+
+    # No second hint while one is pending.
+    await runner._note_tool_outcome(call, _outcome(call, ok=False))
+    assert runner._pending_loop_hint is hint
+    assert [m for m in runner._state.messages if isinstance(m, InjectedContext)] == [hint]
+    runner._event.assert_awaited_once()
+
+
+async def test_loop_hint_any_tool_threshold_and_success_reset() -> None:
+    runner = _bare_runner()
+
+    # Six consecutive failures with different signatures (different tools/args).
+    for index in range(6):
+        call = ToolCall(name=f"tool_{index}", arguments={"i": index})
+        await runner._note_tool_outcome(call, _outcome(call, ok=False))
+        if index < 5:
+            assert getattr(runner, "_pending_loop_hint", None) is None
+    assert isinstance(runner._pending_loop_hint, InjectedContext)
+
+    # A success resets both streaks on a fresh runner.
+    runner = _bare_runner()
+    call = ToolCall(name="shell", arguments={"command": "make test"})
+    await runner._note_tool_outcome(call, _outcome(call, ok=False))
+    await runner._note_tool_outcome(call, _outcome(call, ok=False))
+    await runner._note_tool_outcome(call, _outcome(call, ok=True))
+    await runner._note_tool_outcome(call, _outcome(call, ok=False))
+    await runner._note_tool_outcome(call, _outcome(call, ok=False))
+    assert getattr(runner, "_pending_loop_hint", None) is None
+    await runner._note_tool_outcome(call, _outcome(call, ok=False))
+    assert isinstance(runner._pending_loop_hint, InjectedContext)

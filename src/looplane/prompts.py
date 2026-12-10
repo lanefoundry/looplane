@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 
 from looplane.contracts import (
     ConversationItem,
@@ -265,6 +267,21 @@ def render_task_request(
     )
 
 
+_ISO_DATETIME_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$"
+)
+
+
+def _date_only_runtime_value(value: object) -> str:
+    """Render a fact date-only when it is an ISO datetime (prompt-cache stability)."""
+
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    text = str(value).strip()
+    match = _ISO_DATETIME_RE.match(text)
+    return match.group(1) if match else text
+
+
 def render_runtime_prompt_context(facts: Mapping[str, object]) -> str:
     """Render bounded runtime facts that may vary by run."""
 
@@ -272,7 +289,7 @@ def render_runtime_prompt_context(facts: Mapping[str, object]) -> str:
         return ""
     lines = [f"[{RUNTIME_CONTEXT_VERSION}]"]
     for key in sorted(facts):
-        value = str(facts[key]).strip()
+        value = _date_only_runtime_value(facts[key])
         if not key or "\x00" in key or "\x00" in value:
             raise ValueError("runtime prompt context facts must be NUL-free")
         lines.append(f"{key}: {value}")

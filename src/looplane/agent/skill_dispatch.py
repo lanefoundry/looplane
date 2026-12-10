@@ -10,7 +10,7 @@ from collections.abc import Sequence
 
 from looplane.contracts import ToolCall, ToolDefinition, ToolObservation
 from looplane.execution.capture import bounded_text
-from looplane.skills import ProjectSkill, skill_unavailable_reason
+from looplane.skills import ProjectSkill, skill_setup_hint, skill_unavailable_reason
 
 MAX_SKILL_RESPONSE_CHARS = 64_000
 
@@ -81,12 +81,15 @@ def execute_invoke_skill(
         )
     reason = skill_unavailable_reason(skill)
     if reason is not None:
+        error = f"Skill {name!r} is unavailable: {reason}."
+        if hint := skill_setup_hint(skill):
+            error += f" Setup: {hint}"
         return ToolObservation(
             tool_call_id=call.tool_call_id,
             name=call.name,
             ok=False,
             content="",
-            error=f"Skill {name!r} is unavailable: {reason}.",
+            error=error,
         )
     header = f"Skill: {skill.name}"
     if skill.description:

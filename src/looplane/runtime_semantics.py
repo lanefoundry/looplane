@@ -7,7 +7,7 @@ evolve independently without weakening permission or lifecycle semantics.
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Literal
@@ -15,7 +15,13 @@ from typing import Annotated, Literal
 from pydantic import Field, TypeAdapter, field_validator, model_validator
 
 from looplane.approvals import ToolEffect
-from looplane.contracts import ContractModel
+from looplane.contracts import (
+    ContractModel,
+    ConversationItem,
+    InjectedContext,
+    Message,
+    ToolObservation,
+)
 
 
 class ContextTelemetryAccuracy(StrEnum):
@@ -116,6 +122,54 @@ def should_remind_context_pressure(
     if max_total_tokens < 1:
         raise ValueError("max_total_tokens must be positive")
     return total_tokens / max_total_tokens >= trigger_ratio
+
+
+def estimate_tokens_text(text: str) -> int:
+    """Rough pre-call token estimate: ceiling of UTF-8 bytes divided by four."""
+
+    if not isinstance(text, str):
+        raise TypeError("text must be str")
+    return (len(text.encode("utf-8")) + 3) // 4
+
+
+def approx_message_tokens(messages: Iterable[ConversationItem]) -> int:
+    """Sum estimated tokens over conversation item contents.
+
+    Handles ``Message.content`` (``None`` ignored), ``ToolObservation.content``,
+    and ``InjectedContext.content``. This is a pre-call estimate only; it never
+    replaces provider-reported usage.
+    """
+
+    total = 0
+    for item in messages:
+        if isinstance(item, (Message, ToolObservation, InjectedContext)):
+            content = item.content
+            if isinstance(content, str):
+                total += estimate_tokens_text(content)
+    return total
+
+
+def context_window_status(
+    *,
+    estimated_tokens: int,
+    context_window: int | None,
+    trigger_ratio: float = 0.85,
+) -> Literal["ok", "pressure", "exceeded"]:
+    """Classify estimated occupancy against a context window before a call."""
+
+    if trigger_ratio <= 0 or trigger_ratio > 1:
+        raise ValueError("trigger_ratio must be within (0, 1]")
+    if estimated_tokens < 0:
+        raise ValueError("estimated_tokens cannot be negative")
+    if context_window is None:
+        return "ok"
+    if context_window < 1:
+        raise ValueError("context_window must be positive")
+    if estimated_tokens >= context_window:
+        return "exceeded"
+    if estimated_tokens / context_window >= trigger_ratio:
+        return "pressure"
+    return "ok"
 
 
 def should_apply_history_summary_fallback(

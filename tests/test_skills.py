@@ -3,12 +3,14 @@ from __future__ import annotations
 import pytest
 
 from looplane.skills import (
+    ProjectSkill,
     SkillError,
     curate_project_skills,
     load_project_skills,
     render_skill_context,
     render_skill_metadata,
     select_project_skills,
+    skill_setup_hint,
     skill_unavailable_reason,
 )
 
@@ -218,6 +220,69 @@ def test_execute_invoke_skill_rejects_unavailable(tmp_path, monkeypatch) -> None
 
     assert obs.ok is True
     assert "Deploy." in obs.content
+
+
+def test_skill_setup_hint_extracts_first_setup_section_bounded() -> None:
+    skill = ProjectSkill(
+        name="deploy",
+        body=(
+            "# Deploy\n\nIntro.\n\n## setup\n\nExport   the token\n"
+            "(`export TOKEN=...`)  before running.\n\n## Usage\n\nIgnore this part."
+        ),
+        source=".looplane/skills/deploy.md",
+    )
+
+    hint = skill_setup_hint(skill)
+
+    assert hint == "Export the token (`export TOKEN=...`) before running."
+    long_skill = ProjectSkill(
+        name="long",
+        body=f"## Setup\n\n{'x' * 600}\n\n## Next\n\ntail",
+        source=".looplane/skills/long.md",
+    )
+    assert skill_setup_hint(long_skill) == "x" * 500
+    assert (
+        skill_setup_hint(
+            ProjectSkill(name="plain", body="No setup here.", source=".looplane/skills/p.md")
+        )
+        is None
+    )
+    assert (
+        skill_setup_hint(
+            ProjectSkill(
+                name="empty",
+                body="## Setup\n\n## Next\n\nbody",
+                source=".looplane/skills/e.md",
+            )
+        )
+        is None
+    )
+
+
+def test_unavailable_skill_metadata_and_invoke_error_include_setup_hint(
+    tmp_path, monkeypatch
+) -> None:
+    from looplane.agent.skill_dispatch import execute_invoke_skill
+    from looplane.contracts import ToolCall
+
+    monkeypatch.delenv("LOOPLANE_TEST_SKILL_TOKEN", raising=False)
+    _write_skill(
+        tmp_path,
+        "deploy.md",
+        "---\nname: deploy\nrequires_env: LOOPLANE_TEST_SKILL_TOKEN\n---\n"
+        "Deploy steps.\n\n## Setup\n\n"
+        "Set LOOPLANE_TEST_SKILL_TOKEN in your env.\n\n## Usage\n\nRun it.",
+    )
+    loaded = load_project_skills(tmp_path)
+
+    metadata = render_skill_metadata(loaded)
+    assert "unavailable:" in metadata
+    assert "setup: Set LOOPLANE_TEST_SKILL_TOKEN in your env." in metadata
+
+    call = ToolCall(tool_call_id="tc-setup", name="invoke_skill", arguments={"name": "deploy"})
+    obs = execute_invoke_skill(call, loaded)
+    assert obs.ok is False
+    assert "Setup: Set LOOPLANE_TEST_SKILL_TOKEN in your env." in (obs.error or "")
 
 
 def test_curate_archives_old_unpinned_and_keeps_pinned(tmp_path) -> None:
