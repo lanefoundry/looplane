@@ -81,7 +81,12 @@ class McpServerStatus:
     detail: str = ""
 
     def as_event(self) -> dict[str, Any]:
-        return {"name": self.name, "state": self.state, "tools": self.tools, "detail": self.detail}
+        return {
+            "name": self.name,
+            "status": self.state,
+            "tools": self.tools,
+            "detail": self.detail,
+        }
 
 
 def classify_mcp_failure(error: BaseException) -> McpServerState:

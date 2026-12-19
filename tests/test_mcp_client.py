@@ -1045,3 +1045,20 @@ def test_upsert_and_remove_roundtrip_never_clobbers_malformed_file(tmp_path: Pat
     with pytest.raises(McpError):
         upsert_mcp_server(path, "c", {"command": "x"})
     assert path.read_text(encoding="utf-8") == "{not json"
+
+
+def test_mcp_server_status_event_avoids_reserved_event_keys() -> None:
+    from looplane.tooling.mcp_bridge import McpServerStatus
+
+    status = McpServerStatus("legacy", "failed", detail="boom")
+    payload = status.as_event()
+
+    assert payload == {
+        "name": "legacy",
+        "status": "failed",
+        "tools": 0,
+        "detail": "boom",
+    }
+    # RunPersistence.emit() already binds ``state``; a payload key with that
+    # name makes every emission raise TypeError and fail the run.
+    assert "state" not in payload

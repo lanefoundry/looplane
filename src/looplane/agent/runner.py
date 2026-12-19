@@ -193,6 +193,22 @@ class AgentRunner:
         if self._executor is not None:
             self._executor.close()
 
+    @property
+    def mcp_statuses(self) -> tuple[Any, ...]:
+        """Last discovery outcome per configured MCP server, if an executor exists."""
+
+        if self._executor is None:
+            return ()
+        return tuple(self._executor.mcp_statuses)
+
+    def reconnect_mcp_servers(self, name: str | None = None) -> None:
+        """Retry failed MCP servers on the next discovery pass."""
+
+        if self._executor is None:
+            raise RuntimeError("no executor is running")
+        self._executor.mcp_bridge.reconnect(name)
+        self._mcp_status_reported.clear()
+
     def __init__(
         self,
         task: TaskContract,
@@ -267,6 +283,7 @@ class AgentRunner:
             CompositeEventSink((durable_sink, event_sink)) if event_sink else durable_sink
         )
         self._state = TurnState()
+        self._mcp_status_reported: dict[str, tuple[str, int, str]] = {}
         self._context_state = ContextState()
         self._persistence = RunPersistence(self.run_id, self.run_dir, self._event_sink)
         self._lifecycle = BoundedRunLifecycle(self._persistence)
@@ -1635,6 +1652,18 @@ class AgentRunner:
                 mcp_tools_changed = await asyncio.to_thread(
                     self._executor.refresh_mcp_tool_definitions
                 )
+                for status in self._executor.mcp_statuses:
+                    if self._mcp_status_reported.get(status.name) != (
+                        status.state,
+                        status.tools,
+                        status.detail,
+                    ):
+                        self._mcp_status_reported[status.name] = (
+                            status.state,
+                            status.tools,
+                            status.detail,
+                        )
+                        await self._event("mcp.server_status", **status.as_event())
                 if mcp_tools_changed:
                     await self._event(
                         "mcp.tools_refreshed",

@@ -129,16 +129,31 @@ def mcp_list(*, repository: Path) -> None:
             transport = f"stdio: {config.command} (+{len(config.args)} args)"
         else:
             host = urlparse(config.url or "").hostname or "?"
-            transport = f"http: {host}"
+            transport = f"http: {host} ({config.transport})"
         state = "allowlisted" if config.name in allowed else "not allowlisted"
         if not config.enabled:
             state += ", disabled in config"
         oauth = _oauth_status(config.name) if config.oauth is not None else "oauth: -"
         env_keys = ", ".join(sorted(config.env)) or "-"
         header_keys = ", ".join(sorted(config.headers)) or "-"
+        filters = []
+        if config.include_tools:
+            filters.append(f"include: {', '.join(config.include_tools)}")
+        if config.exclude_tools:
+            filters.append(f"exclude: {', '.join(config.exclude_tools)}")
+        extra = ""
+        if filters:
+            extra += f" · {' · '.join(filters)}"
+        if config.required:
+            extra += " · required"
+        extra += (
+            f" · startup {config.startup_timeout_sec:g}s / tool {config.tool_timeout_sec:g}s"
+            if config.startup_timeout_sec != 10.0 or config.tool_timeout_sec != 30.0
+            else ""
+        )
         typer.echo(
             f"{config.name}  [{entry.scope}]  {transport}\n"
-            f"    {state} · {oauth} · env: {env_keys} · headers: {header_keys}"
+            f"    {state} · {oauth} · env: {env_keys} · headers: {header_keys}{extra}"
         )
 
 
