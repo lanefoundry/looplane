@@ -43,7 +43,7 @@ from looplane.tooling.definitions import (
 )
 from looplane.tooling.filesystem import OutputLimits, ReadLimits, WorkspaceFiles
 from looplane.tooling.git import WorkspaceGit
-from looplane.tooling.mcp_bridge import McpBridge, McpClient, McpToolNames
+from looplane.tooling.mcp_bridge import McpBridge, McpClient, McpServerStatus, McpToolNames
 from looplane.tooling.media import view_image as _view_image
 from looplane.tooling.patch_validation import PatchLimits, UnifiedDiffValidator
 from looplane.tooling.patching import PatchOperations
@@ -366,6 +366,12 @@ class ToolExecutor:
 
     def close(self) -> None:
         self.mcp_bridge.close()
+
+    @property
+    def mcp_statuses(self) -> tuple[McpServerStatus, ...]:
+        """Last discovery outcome per configured MCP server, by name."""
+
+        return tuple(self.mcp_bridge.statuses[name] for name in sorted(self.mcp_bridge.statuses))
 
     def _mcp_tool_definitions(self) -> tuple[ToolDefinition, ...]:
         return self.mcp_bridge.discover()
@@ -715,7 +721,9 @@ class ToolExecutor:
                             raise ToolExecutionError("uri must be a non-empty string")
                         content = client.read_resource(
                             uri,
-                            timeout_seconds=self._effective_timeout(30.0, timeout_seconds),
+                            timeout_seconds=self._effective_timeout(
+                                client.config.tool_timeout_sec, timeout_seconds
+                            ),
                         )
                     return ToolObservation(
                         tool_call_id=tool_call_id,
@@ -755,7 +763,9 @@ class ToolExecutor:
                         content = client.get_prompt(
                             prompt_name,
                             prompt_arguments,
-                            timeout_seconds=self._effective_timeout(30.0, timeout_seconds),
+                            timeout_seconds=self._effective_timeout(
+                                client.config.tool_timeout_sec, timeout_seconds
+                            ),
                         )
                     return ToolObservation(
                         tool_call_id=tool_call_id,
@@ -782,7 +792,9 @@ class ToolExecutor:
                     ok, content, error = client.call_tool(
                         remote_tool,
                         arguments,
-                        timeout_seconds=self._effective_timeout(30.0, timeout_seconds),
+                        timeout_seconds=self._effective_timeout(
+                            client.config.tool_timeout_sec, timeout_seconds
+                        ),
                     )
                     return ToolObservation(
                         tool_call_id=tool_call_id,

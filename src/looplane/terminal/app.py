@@ -1563,15 +1563,32 @@ class looplaneApp(App[RunResult | None]):
             )
             return
         allowed = effective_mcp_allowlist()
+        live = {
+            status.name: status
+            for status in (getattr(getattr(self, "_runner", None), "mcp_statuses", ()) or ())
+        }
+
+        def describe(entry) -> str:
+            state = live.get(entry.config.name)
+            if state is not None:
+                return (
+                    f"{state.state} · {state.tools} tools"
+                    if state.state == "ready"
+                    else f"{state.state} · /mcp reconnect {entry.config.name}"
+                    if state.state == "needs-auth"
+                    else f"failed to start · /mcp reconnect {entry.config.name}"
+                )
+            return (
+                f"{entry.scope} · "
+                f"{'allowlisted' if entry.config.name in allowed else 'not allowlisted'}"
+                f"{'' if entry.config.enabled else ' · disabled in config'}"
+            )
+
         configured_options = tuple(
             InlineSelectorOption(
                 value=entry.config.name,
                 label=entry.config.name,
-                description=(
-                    f"{entry.scope} · "
-                    f"{'allowlisted' if entry.config.name in allowed else 'not allowlisted'}"
-                    f"{'' if entry.config.enabled else ' · disabled in config'}"
-                ),
+                description=describe(entry),
                 selected=entry.config.name in allowed,
             )
             for entry in entries
@@ -1613,6 +1630,22 @@ class looplaneApp(App[RunResult | None]):
             return
         if requested.startswith(_MCP_IMPORT_PREFIX):
             self._apply_mcp_setup("import", [requested.removeprefix(_MCP_IMPORT_PREFIX)])
+        elif tokens[:1] == ["reconnect"]:
+            target = tokens[1] if len(tokens) > 1 else None
+            runner = getattr(self, "_runner", None)
+            if runner is None or not hasattr(runner, "reconnect_mcp_servers"):
+                self.query_one("#status", Static).update(
+                    "MCP reconnect needs an active looplane run"
+                )
+                return
+            try:
+                runner.reconnect_mcp_servers(target)
+            except Exception as exc:  # noqa: BLE001 - surface, do not kill the TUI
+                self.query_one("#status", Static).update(f"MCP reconnect failed: {exc}")
+                return
+            self.query_one("#status", Static).update(
+                f"MCP reconnect requested{f' · {target}' if target else ''} · applies next turn"
+            )
         elif tokens == ["hide-hint"]:
             from looplane.mcp_setup import dismiss_setup_hint
 

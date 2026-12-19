@@ -35,6 +35,9 @@ looplane 可當作互動式的日常 CLI 使用，同時保持有界、可稽核
   - `looplane mcp import [name...|--all]`（TUI：`/mcp import`）匯入在 Codex、Claude Code、OpenCode 已設定的 server；`looplane mcp add`／`/mcp add <name> <url>` 新增。兩者都會順便加入允許清單。
   - `env` 與 `headers` 支援 `${VAR}`、`${VAR:-default}`（`command`、`args`、`url` 不展開）；變數未設定時該 server 直接失敗，不會送出空值。
   - MCP 審批可選「Always allow <tool>」「Always allow every <server> tool」，存成 `mcp__server__tool`／`mcp__server` allow rule。宣告 `readOnlyHint` 的工具直接執行。
+  - Server 設定可加 `startupTimeoutSec`（預設 10）、`toolTimeoutSec`（預設 30）、`includeTools`/`excludeTools`（glob；exclude 優先）、`required`（啟動失敗即讓整輪失敗，不略過）、`transport`（`auto`｜`http`｜`sse`）。
+  - 某個 server 啟動失敗會被隔離：run 繼續，TUI 會顯示失敗訊息，並以退避方式自動重試。`/mcp reconnect [name]` 立即重試。`looplane mcp list` 會顯示 transport、篩選與逾時。
+  - 舊版 SSE server：`transport: "auto"` 先用 Streamable HTTP，只有 server 回 400/404/405 拒絕時才退回 SSE；退回後這條連線都用 SSE。
 - 程式化 subagent 派遣與原生有界 `dispatch_subagents` fan-out，適用於 general 與 coder 子工作空間。
 - 跨 session memory，提供 `save_memory` 與 `recall_memory` 工具、自動從對話萃取 memory，並透過 `agent/context.py` 組裝進 prompt。
 - 對話持久化、WebSocket attach（含多 tab 獨立 session、共享唯讀 workspace context、斷線 resume）、deterministic replay/fork helpers、SDK facade、session usage summaries、cost estimates 與 OpenTelemetry GenAI export。

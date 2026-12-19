@@ -43,6 +43,7 @@ class FakeClient:
             ),
         )
         self.discovery_error = None
+        self.discovery_timeouts = []
         self.call_error = None
         self.close_error = None
         self.calls = []
@@ -50,7 +51,8 @@ class FakeClient:
         self.content = "output"
         self.result_error = None
 
-    def tool_definitions(self):
+    def tool_definitions(self, *, timeout_seconds=10.0):
+        self.discovery_timeouts.append(timeout_seconds)
         if self.discovery_error:
             raise self.discovery_error
         return self.definitions
@@ -217,20 +219,73 @@ def test_duplicate_config_names_keep_last_client_and_creation_order():
     assert [client.close_count for client in created] == [0, 1, 1]
 
 
-def test_failed_refresh_keeps_previous_definitions_and_partial_routes(executor):
-    client = executor.mcp_bridge.clients["local"]
-    definitions = executor.definitions
-    mcp_definitions = executor.mcp_bridge.definitions
-    client.discovery_error = McpError("discovery failed")
-    with pytest.raises(McpError, match="discovery failed"):
-        executor.refresh_mcp_tool_definitions()
-    assert executor.definitions is definitions
-    assert executor.mcp_bridge.definitions is mcp_definitions
-    assert executor.mcp_bridge.tools == {}
-    assert len(executor.mcp_bridge.resource_tools) == len(executor.mcp_bridge.prompt_tools) == 2
+def test_failed_server_is_isolated_reported_and_retried_after_backoff():
+    now = [100.0]
+    created = {}
+
+    def factory(cfg):
+        created[cfg.name] = FakeClient(cfg)
+        return created[cfg.name]
+
+    bridge = McpBridge(
+        (config("good"), config("bad", startupTimeoutSec=4)),
+        client_factory=factory,
+        names=NAMES,
+        clock=lambda: now[0],
+    )
+    created["bad"].discovery_error = McpError("MCP HTTP server 'bad' returned HTTP 401: nope")
+
+    names = {item.name for item in bridge.discover()}
+    assert "mcp__good__echo" in names
+    assert not any("__bad__" in name for name in names)
+    assert created["bad"].discovery_timeouts == [4.0]
+    assert created["bad"].close_count == 1
+    assert bridge.statuses["good"].state == "ready"
+    assert bridge.statuses["good"].tools == 1
+    assert bridge.statuses["bad"].state == "needs-auth"
+    assert "HTTP 401" in bridge.statuses["bad"].detail
+
+    # Within the backoff window the failed server is not contacted again.
+    bridge.discover()
+    assert created["bad"].discovery_timeouts == [4.0]
+
+    created["bad"].discovery_error = None
+    now[0] += 16
+    assert "mcp__bad__echo" in {item.name for item in bridge.discover()}
+    assert bridge.statuses["bad"].state == "ready"
+
+
+def test_reconnect_retries_a_failed_server_immediately():
+    bridge = make_bridge((config("bad"),))
+    client = bridge.clients["bad"]
+    client.discovery_error = McpError("could not start MCP server 'bad'")
+    bridge.discover()
+    assert bridge.statuses["bad"].state == "failed"
     client.discovery_error = None
-    assert executor.refresh_mcp_tool_definitions() is False
-    assert executor.execute(ToolCall(name="mcp__local__echo")).ok
+    bridge.discover()
+    assert bridge.statuses["bad"].state == "failed"
+    bridge.reconnect("bad")
+    bridge.discover()
+    assert bridge.statuses["bad"].state == "ready"
+
+
+def test_required_server_failure_still_propagates():
+    bridge = make_bridge((config("must", required=True),))
+    bridge.clients["must"].discovery_error = McpError("discovery failed")
+    with pytest.raises(McpError, match="discovery failed"):
+        bridge.discover()
+
+
+def test_include_and_exclude_tools_filter_discovery():
+    bridge = make_bridge((config("srv", includeTools=["web_*"], excludeTools=["web_delete"]),))
+    client = bridge.clients["srv"]
+    client.definitions = tuple(
+        client.definitions[0].model_copy(update={"name": f"mcp__srv__{tool}"})
+        for tool in ("web_search", "web_delete", "shell")
+    )
+    names = {item.name for item in bridge.discover() if item.name.startswith("mcp__")}
+    assert names == {"mcp__srv__web_search"}
+    assert bridge.statuses["srv"].tools == 1
 
 
 def test_refresh_detects_metadata_changes_removes_stale_routes_and_preserves_builtins(executor):

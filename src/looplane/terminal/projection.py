@@ -630,6 +630,23 @@ class TerminalProjection:
             action = self._tool_actions.get(action_id)
             if action is not None:
                 action.set_state("waiting", detail="Waiting for permission")
+        elif event_type == "mcp.server_status" and isinstance(data.get("name"), str):
+            name = str(data["name"])
+            state = str(data.get("status", ""))
+            if state == "ready":
+                self.write_timeline(f"MCP {name} ready", f"{data.get('tools', 0)} tools")
+            elif state == "needs-auth":
+                self.write_timeline(
+                    f"⚠ MCP {name} needs auth",
+                    str(data.get("detail") or "") or None,
+                    severity="failure",
+                )
+            elif state == "failed":
+                self.write_timeline(
+                    f"⚠ MCP {name} failed to start",
+                    str(data.get("detail") or "") or None,
+                    severity="failure",
+                )
         elif event_type == "approval.resolved" and isinstance(action_id, str):
             action = self._tool_actions.get(action_id)
             if action is not None:

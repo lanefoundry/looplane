@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from looplane.contracts import ToolDefinition
 
@@ -54,13 +56,52 @@ class McpToolNames:
     split_tool: Callable[[str], tuple[str, str] | None]
 
 
+McpServerState = Literal["ready", "failed", "needs-auth"]
+
+# Failed servers are retried with exponential backoff instead of on every step.
+_RETRY_BASE_SECONDS = 15.0
+_RETRY_MAX_SECONDS = 300.0
+_NEEDS_AUTH_MARKERS = (
+    "HTTP 401",
+    "HTTP 403",
+    "token env var",
+    "access token",
+    "is not set",
+    "is unset",
+)
+
+
+@dataclass(frozen=True)
+class McpServerStatus:
+    """Last discovery outcome for one configured server."""
+
+    name: str
+    state: McpServerState
+    tools: int = 0
+    detail: str = ""
+
+    def as_event(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "status": self.state,
+            "tools": self.tools,
+            "detail": self.detail,
+        }
+
+
+def classify_mcp_failure(error: BaseException) -> McpServerState:
+    message = str(error)
+    return "needs-auth" if any(marker in message for marker in _NEEDS_AUTH_MARKERS) else "failed"
+
+
 class McpBridge:
     """Own configured clients, discovery definitions and live dispatch mappings.
 
     Construction consumes the client factory without retaining it, so a bound
     executor construction method does not make this owner retain its executor.
-    Discovery intentionally rebuilds mappings in place and lets errors propagate;
-    a failed discovery retains the established partial-mapping behavior.
+    Discovery isolates each server: one that fails to start is recorded in
+    :attr:`statuses`, skipped, and retried with backoff, so it cannot break the
+    run. Servers marked ``required`` still propagate their error.
     """
 
     def __init__(
@@ -69,6 +110,7 @@ class McpBridge:
         *,
         client_factory: Callable[[NativeMcpServerConfig], McpClient],
         names: McpToolNames,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.configs = tuple(configs)
         self.names = names
@@ -79,6 +121,10 @@ class McpBridge:
         self.resource_tools: dict[str, tuple[McpClient, str]] = {}
         self.prompt_tools: dict[str, tuple[McpClient, str]] = {}
         self.definitions: tuple[ToolDefinition, ...] = ()
+        self.statuses: dict[str, McpServerStatus] = {}
+        self._clock = clock
+        self._retry_at: dict[str, float] = {}
+        self._failures: dict[str, int] = {}
 
     def clear_routes(self) -> None:
         self.tools.clear()
@@ -88,17 +134,58 @@ class McpBridge:
     def discover(self) -> tuple[ToolDefinition, ...]:
         self.clear_routes()
         definitions: list[ToolDefinition] = []
-        for client in self.clients.values():
+        now = self._clock()
+        for name, client in self.clients.items():
+            if now < self._retry_at.get(name, 0.0):
+                continue
+            config = client.config
+            try:
+                discovered = client.tool_definitions(timeout_seconds=config.startup_timeout_sec)
+            except Exception as exc:
+                if config.required:
+                    raise
+                self._record_failure(client, exc, now)
+                continue
+            self._failures.pop(name, None)
+            self._retry_at.pop(name, None)
             definitions.extend(self.bridge_definitions(client))
-            for definition in client.tool_definitions():
+            enabled = 0
+            for definition in discovered:
                 split = self.names.split_tool(definition.name)
                 if split is None:
                     continue
                 _server, remote_tool = split
+                if not config.tool_enabled(remote_tool):
+                    continue
                 self.tools[definition.name] = (client, remote_tool)
                 definitions.append(definition)
+                enabled += 1
+            self.statuses[name] = McpServerStatus(name, "ready", tools=enabled)
         self.definitions = tuple(definitions)
         return self.definitions
+
+    def _record_failure(self, client: McpClient, error: BaseException, now: float) -> None:
+        name = client.config.name
+        failures = self._failures.get(name, 0) + 1
+        self._failures[name] = failures
+        delay = min(_RETRY_BASE_SECONDS * 2 ** (failures - 1), _RETRY_MAX_SECONDS)
+        self._retry_at[name] = now + delay
+        with contextlib.suppress(Exception):
+            client.close()
+        self.statuses[name] = McpServerStatus(
+            name, classify_mcp_failure(error), detail=str(error)[:500]
+        )
+
+    def reconnect(self, name: str | None = None) -> None:
+        """Forget failures and close connections so the next discovery retries now."""
+
+        for server, client in self.clients.items():
+            if name is not None and server != name:
+                continue
+            self._failures.pop(server, None)
+            self._retry_at.pop(server, None)
+            with contextlib.suppress(Exception):
+                client.close()
 
     def close(self) -> None:
         for client in self.clients.values():
