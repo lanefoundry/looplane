@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import hashlib
 import json
 import os
@@ -16,7 +17,7 @@ from base64 import urlsafe_b64encode
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 import httpx
@@ -289,6 +290,35 @@ class NativeMcpServerConfig(BaseModel):
     bearer_token_env_var: str | None = Field(default=None, alias="bearerTokenEnvVar")
     oauth: NativeMcpOAuthConfig | None = None
     enabled: bool = True
+    # "auto" speaks Streamable HTTP and falls back to the legacy SSE transport
+    # only when the server explicitly rejects it; "sse" forces the legacy one.
+    transport: Literal["auto", "http", "sse"] = "auto"
+    startup_timeout_sec: float = Field(default=10.0, gt=0, le=600, alias="startupTimeoutSec")
+    tool_timeout_sec: float = Field(default=30.0, gt=0, le=3600, alias="toolTimeoutSec")
+    include_tools: tuple[str, ...] = Field(default=(), alias="includeTools")
+    exclude_tools: tuple[str, ...] = Field(default=(), alias="excludeTools")
+    # A required server that fails to start fails the run instead of being skipped.
+    required: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_claude_transport_type(cls, data: Any) -> Any:
+        """Map Claude-style ``"type": "sse"|"http"`` onto ``transport``."""
+
+        if isinstance(data, Mapping) and "transport" not in data:
+            kind = data.get("type")
+            if kind in {"sse", "http"}:
+                return {**data, "transport": kind}
+        return data
+
+    def tool_enabled(self, remote_tool: str) -> bool:
+        """Apply ``includeTools``/``excludeTools`` (shell-style globs; exclude wins)."""
+
+        if any(fnmatch.fnmatchcase(remote_tool, pattern) for pattern in self.exclude_tools):
+            return False
+        if not self.include_tools:
+            return True
+        return any(fnmatch.fnmatchcase(remote_tool, pattern) for pattern in self.include_tools)
 
     @field_validator("name")
     @classmethod
@@ -375,6 +405,8 @@ class NativeMcpServerConfig(BaseModel):
             raise ValueError("MCP OAuth authorization-code config requires HTTP transport")
         if self.oauth is not None and self.bearer_token_env_var is not None:
             raise ValueError("MCP config cannot set both oauth and bearerTokenEnvVar")
+        if self.url is None and self.transport != "auto":
+            raise ValueError("MCP transport applies only to url servers")
         return self
 
 
@@ -988,14 +1020,19 @@ class StdioMcpClient:
         return bounded_text("\n".join(rendered), self.max_output_chars)
 
 
+class _SseRejected(Exception):
+    """The server rejected Streamable HTTP; retry once over legacy SSE."""
+
+
 class HttpMcpClient(StdioMcpClient):
-    """Synchronous Streamable HTTP MCP client for allowlisted remote servers."""
+    """Synchronous Streamable HTTP/SSE MCP client for allowlisted remote servers."""
 
     def __init__(
         self,
         config: NativeMcpServerConfig,
         *,
         max_output_chars: int = 200_000,
+        http_client: httpx.Client | None = None,
     ) -> None:
         self.config = config
         self.cwd = Path.cwd()
@@ -1006,18 +1043,51 @@ class HttpMcpClient(StdioMcpClient):
         self._lock = threading.RLock()
         self._initialized = False
         self._client: httpx.Client | None = None
+        self._owns_http_client = http_client is None
+        self._injected_http_client = http_client
         self._session_id: str | None = None
+        self._transport_mode: str = config.transport
+        self._sse_endpoint: str | None = None
+        self._sse_stream: Any = None
+        self._sse_thread: threading.Thread | None = None
+        self._sse_pending: dict[Any, str] = {}
+        self._sse_condition = threading.Condition()
+        self._sse_error: str | None = None
+
+    @property
+    def negotiated_transport(self) -> str:
+        """Transport in use after negotiation: ``"http"`` or ``"sse"``."""
+
+        return "sse" if self._transport_mode == "sse" else "http"
 
     def close(self) -> None:
+        self._close_sse_stream()
         client = self._client
         self._client = None
         self._initialized = False
-        if client is not None:
+        self._session_id = None
+        self._transport_mode = self.config.transport
+        if client is not None and self._owns_http_client:
             client.close()
+
+    def _close_sse_stream(self) -> None:
+        with self._sse_condition:
+            stream, self._sse_stream = self._sse_stream, None
+            self._sse_endpoint = None
+            self._sse_pending.clear()
+            self._sse_error = None
+            thread, self._sse_thread = self._sse_thread, None
+        if stream is not None:
+            with contextlib.suppress(Exception):
+                stream.close()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2)
 
     def _start(self) -> None:
         if self._client is None:
-            self._client = httpx.Client(timeout=30.0, follow_redirects=False)
+            self._client = self._injected_http_client or httpx.Client(
+                timeout=30.0, follow_redirects=False
+            )
 
     def _notify(self, method: str) -> None:
         self._start()
@@ -1058,6 +1128,33 @@ class HttpMcpClient(StdioMcpClient):
         *,
         timeout_seconds: float,
     ) -> Mapping[str, Any] | None:
+        if self._transport_mode == "sse":
+            try:
+                return self._send_sse(message, timeout_seconds=timeout_seconds)
+            except _SseRejected as exc:
+                raise McpError(
+                    f"MCP server {self.config.name!r} SSE transport failed: {exc}"
+                ) from exc
+        try:
+            return self._send_http_once(message, timeout_seconds=timeout_seconds)
+        except _SseRejected as rejected:
+            if self._transport_mode != "auto":
+                raise
+            self._transport_mode = "sse"
+            try:
+                return self._send_sse(message, timeout_seconds=timeout_seconds)
+            except _SseRejected as second:
+                raise McpError(
+                    f"MCP server {self.config.name!r} rejected Streamable HTTP "
+                    f"({rejected}) and SSE transport failed: {second}"
+                ) from second
+
+    def _send_http_once(
+        self,
+        message: Mapping[str, Any],
+        *,
+        timeout_seconds: float,
+    ) -> Mapping[str, Any] | None:
         self._start()
         if self._client is None or self.config.url is None:
             raise McpError(f"MCP HTTP server {self.config.name!r} is not configured")
@@ -1076,6 +1173,15 @@ class HttpMcpClient(StdioMcpClient):
                     return None
                 if response.status_code >= 400:
                     payload = self._read_response_text(response, limit=4_000)
+                    if self._transport_mode == "auto" and response.status_code in (
+                        400,
+                        404,
+                        405,
+                    ):
+                        raise _SseRejected(
+                            f"HTTP {response.status_code}"
+                            + (f": {payload[:200]}" if payload else "")
+                        )
                     raise McpError(
                         f"MCP HTTP server {self.config.name!r} returned HTTP "
                         f"{response.status_code}: {payload}"
@@ -1092,6 +1198,143 @@ class HttpMcpClient(StdioMcpClient):
                 raise McpError("MCP HTTP response has an unsupported content type")
         except (httpx.HTTPError, json.JSONDecodeError) as exc:
             raise McpError(f"MCP HTTP request failed: {exc}") from exc
+
+    def _send_sse(
+        self, message: Mapping[str, Any], *, timeout_seconds: float
+    ) -> Mapping[str, Any] | None:
+        self._ensure_sse_stream(timeout_seconds=timeout_seconds)
+        if self._client is None or self.config.url is None or self._sse_endpoint is None:
+            raise McpError(f"MCP HTTP server {self.config.name!r} is not configured")
+        message_id = message.get("id")
+        headers = self._headers()
+        url = urljoin(self.config.url, self._sse_endpoint)
+        try:
+            response = self._client.post(
+                url, headers=headers, json=dict(message), timeout=timeout_seconds
+            )
+        except httpx.HTTPError as exc:
+            raise _SseRejected(str(exc)) from exc
+        if response.status_code >= 400:
+            raise _SseRejected(f"HTTP {response.status_code}: {response.text[:200]}")
+        if message_id is None:
+            return None
+        deadline = time.monotonic() + timeout_seconds
+        with self._sse_condition:
+            while True:
+                if self._sse_error is not None:
+                    raise _SseRejected(self._sse_error)
+                payload = self._sse_pending.pop(message_id, None)
+                if payload is not None:
+                    return json.loads(payload)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _SseRejected(f"timed out after {timeout_seconds:g} seconds")
+                self._sse_condition.wait(timeout=remaining)
+
+    def _ensure_sse_stream(self, *, timeout_seconds: float) -> None:
+        if self._sse_stream is not None and self._sse_endpoint is not None:
+            return
+        self._close_sse_stream()
+        self._start()
+        if self._client is None or self.config.url is None:
+            raise McpError(f"MCP HTTP server {self.config.name!r} is not configured")
+        headers = self._headers()
+        try:
+            stream = self._client.stream(
+                "GET",
+                self.config.url,
+                headers=headers,
+                timeout=timeout_seconds,
+            )
+            response = stream.__enter__()
+        except httpx.HTTPError as exc:
+            raise _SseRejected(str(exc)) from exc
+        self._capture_session_id(response)
+        if response.status_code >= 400:
+            payload = self._read_response_text(response, limit=4_000)
+            with contextlib.suppress(Exception):
+                response.__exit__(None, None, None)
+            raise _SseRejected(
+                f"HTTP {response.status_code}: {payload[:200]}"
+                if payload
+                else f"HTTP {response.status_code}"
+            )
+        self._sse_stream = response
+        self._sse_thread = threading.Thread(
+            target=self._sse_reader, name=f"mcp-sse-{self.config.name}", daemon=True
+        )
+        self._sse_thread.start()
+        deadline = time.monotonic() + timeout_seconds
+        with self._sse_condition:
+            while self._sse_endpoint is None:
+                if self._sse_error is not None:
+                    self._sse_error = None
+                    stream, self._sse_stream = self._sse_stream, None
+                    self._sse_thread = None
+                    error = "MCP SSE stream closed before the endpoint event"
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    error = f"timed out after {timeout_seconds:g} seconds"
+                    stream, self._sse_stream = self._sse_stream, None
+                    self._sse_thread = None
+                    break
+                self._sse_condition.wait(timeout=remaining)
+            else:
+                return
+        if stream is not None:
+            with contextlib.suppress(Exception):
+                stream.close()
+        raise _SseRejected(error)
+
+    def _sse_reader(self) -> None:
+        buffer = ""
+        try:
+            stream = self._sse_stream
+            if stream is None:
+                return
+            for chunk in stream.iter_bytes():
+                buffer += chunk.decode("utf-8", errors="strict")
+                while "\n\n" in buffer:
+                    block, buffer = buffer.split("\n\n", 1)
+                    self._handle_sse_block(block)
+                if len(buffer) > self.max_output_chars:
+                    raise _SseRejected("MCP SSE stream exceeded the output limit")
+            if buffer.strip():
+                self._handle_sse_block(buffer)
+        except Exception as exc:  # noqa: BLE001 - surfaced to the waiting request
+            with self._sse_condition:
+                if self._sse_error is None:
+                    self._sse_error = str(exc)
+                self._sse_condition.notify_all()
+
+    def _handle_sse_block(self, block: str) -> None:
+        event_name = ""
+        data_lines: list[str] = []
+        for raw_line in block.splitlines():
+            line = raw_line.rstrip("\r")
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].lstrip(" "))
+        if not data_lines:
+            return
+        data = "\n".join(data_lines)
+        if event_name == "endpoint" or (not event_name and not self._sse_endpoint):
+            with self._sse_condition:
+                if self._sse_endpoint is None:
+                    self._sse_endpoint = data.strip()
+                self._sse_condition.notify_all()
+            return
+        try:
+            parsed = json.loads(data)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(parsed, Mapping) or "id" not in parsed:
+            return
+        with self._sse_condition:
+            self._sse_pending[parsed["id"]] = data
+            self._sse_condition.notify_all()
 
     def _headers(self) -> dict[str, str]:
         headers = {

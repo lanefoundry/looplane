@@ -5,6 +5,7 @@ import os
 import stat
 import sys
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import httpx
@@ -13,11 +14,13 @@ import pytest
 from looplane.approvals import ToolEffect, effect_for_tool, effect_for_tool_definition
 from looplane.contracts import ToolCall, ToolDefinition, VerificationCommand
 from looplane.mcp_client import (
+    HttpMcpClient,
     McpError,
     McpOAuthClient,
     McpOAuthCredential,
     McpOAuthCredentialStore,
     NativeMcpOAuthConfig,
+    NativeMcpServerConfig,
     discover_http_auth_metadata,
     load_all_mcp_server_configs,
     load_native_mcp_server_configs,
@@ -694,6 +697,7 @@ def test_http_mcp_requires_configured_bearer_token(tmp_path: Path) -> None:
                     "remote": {
                         "url": "https://mcp.example.test/mcp",
                         "bearerTokenEnvVar": "MISSING_MCP_TOKEN",
+                        "required": True,
                     }
                 }
             }
@@ -707,6 +711,123 @@ def test_http_mcp_requires_configured_bearer_token(tmp_path: Path) -> None:
             verification_commands=(VerificationCommand(name="noop", argv=("true",)),),
             mcp_servers=load_native_mcp_server_configs(tmp_path, allowlist=("remote",)),
         )
+
+
+def _sse_handler_factory(
+    *,
+    reject_http_status: int | None = None,
+    calls: list[dict[str, object]] | None = None,
+    omit_endpoint: bool = False,
+) -> Callable[[httpx.Request], httpx.Response]:
+    queue: list[dict[str, object]] = []
+
+    def sse_content() -> bytes:
+        chunks: list[str] = []
+        if not omit_endpoint:
+            chunks.append("event: endpoint\ndata: /messages?session=sse-1\n\n")
+        for item in queue:
+            chunks.append(f"event: message\ndata: {json.dumps(item)}\n\n")
+        return "".join(chunks).encode()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+
+            def stream() -> Iterator[bytes]:
+                delivered = 0
+                while True:
+                    content = sse_content()
+                    if len(content) > delivered:
+                        yield content[delivered:]
+                        delivered = len(content)
+                    else:
+                        time.sleep(0.02)
+
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=stream(),
+                request=request,
+            )
+        body = json.loads(request.content or b"{}")
+        if calls is not None:
+            calls.append({"method": body.get("method"), "path": str(request.url.path)})
+        if str(request.url.path) == "/messages" and reject_http_status is None:
+            method = body.get("method")
+            request_id = body.get("id")
+            if method == "initialize":
+                result: dict[str, object] = {
+                    "protocolVersion": "2026-07-28",
+                    "capabilities": {"tools": {}},
+                }
+            elif method == "tools/list":
+                result = {"tools": [{"name": "lookup", "inputSchema": {"type": "object"}}]}
+            elif method == "tools/call":
+                result = {"content": [{"type": "text", "text": "legacy:42"}]}
+            else:
+                result = {}
+            queue.append({"jsonrpc": "2.0", "id": request_id, "result": result})
+            return httpx.Response(202)
+        if reject_http_status is not None:
+            return httpx.Response(reject_http_status, text="streamable only", request=request)
+        raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+    return handler
+
+
+def test_http_mcp_falls_back_to_sse_when_streamable_http_is_rejected() -> None:
+    calls: list[dict[str, object]] = []
+    # POST /mcp is rejected by the routing layer, but the legacy endpoint works.
+    base = _sse_handler_factory(calls=calls)
+
+    def routing(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and str(request.url.path) == "/mcp":
+            return httpx.Response(405, text="streamable HTTP not supported", request=request)
+        return base(request)
+
+    http = httpx.Client(transport=httpx.MockTransport(routing))
+    client = HttpMcpClient(
+        NativeMcpServerConfig(name="legacy", url="https://mcp.example.test/mcp"),
+        http_client=http,
+    )
+    try:
+        definitions = client.tool_definitions(timeout_seconds=5)
+        assert [item.name for item in definitions] == ["mcp__legacy__lookup"]
+        assert client.negotiated_transport == "sse"
+        ok, content, error = client.call_tool("lookup", {"key": "x"}, timeout_seconds=5)
+        assert (ok, content, error) == (True, "legacy:42", None)
+    finally:
+        client.close()
+    assert calls
+    assert all(call["path"] in ("/mcp", "/messages") for call in calls)
+
+
+def test_http_mcp_sse_transport_is_used_when_forced() -> None:
+    handler = _sse_handler_factory()
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    client = HttpMcpClient(
+        NativeMcpServerConfig(name="legacy", url="https://mcp.example.test/mcp", transport="sse"),
+        http_client=http,
+    )
+    try:
+        definitions = client.tool_definitions(timeout_seconds=5)
+        assert [item.name for item in definitions] == ["mcp__legacy__lookup"]
+        assert client.negotiated_transport == "sse"
+    finally:
+        client.close()
+
+
+def test_http_mcp_reports_sse_endpoint_missing() -> None:
+    handler = _sse_handler_factory(omit_endpoint=True)
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    client = HttpMcpClient(
+        NativeMcpServerConfig(name="legacy", url="https://mcp.example.test/mcp", transport="sse"),
+        http_client=http,
+    )
+    try:
+        with pytest.raises(McpError, match="SSE transport failed"):
+            client.tool_definitions(timeout_seconds=2)
+    finally:
+        client.close()
 
 
 def test_tool_executor_exposes_mcp_resource_and_prompt_read_only_bridges(tmp_path: Path) -> None:
