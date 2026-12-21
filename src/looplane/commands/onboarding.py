@@ -7,7 +7,6 @@ import json
 
 import typer
 
-from looplane import muse_local
 from looplane.cli_config import (
     CliConfig,
     default_cli_config_path,
@@ -43,6 +42,8 @@ ONBOARDING_PROVIDERS = (
 
 def onboarding_providers() -> tuple[tuple[str, str], ...]:
     """Discover the local model at setup time, keeping existing provider numbers stable."""
+    from looplane import muse_local
+
     if muse_local.installed():
         return (*ONBOARDING_PROVIDERS, ("muse-local", "Muse Glimmer 1.5 · Local (Metal)"))
     return ONBOARDING_PROVIDERS
@@ -127,6 +128,8 @@ def _choose_provider(*, current: str | None, ollama_models: tuple[str, ...]) -> 
 
 def _choose_model(*, provider: str, current: str | None, ollama_models: tuple[str, ...]) -> str:
     if provider == "muse-local":
+        from looplane import muse_local
+
         return muse_local.MODEL_ID
     if provider == "ollama" and ollama_models:
         choices = list(dict.fromkeys(([current] if current else []) + list(ollama_models)))
@@ -255,6 +258,8 @@ def configure(
         else:
             resolved_fallbacks = current.fallback_models
         if provider == "muse-local":
+            from looplane import muse_local
+
             model = muse_local.MODEL_ID
             clear_api_url = True
         updated = CliConfig(
