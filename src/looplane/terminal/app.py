@@ -171,6 +171,7 @@ if TYPE_CHECKING:
     from looplane.provider_verification import VerificationResult
 
 _AUTOMATIC_MODEL = "__automatic__"
+_MUSE_EFFORTS = ("low", "medium", "high")
 _MCP_IMPORT_PREFIX = "import:"
 _IDLE_CONFIRM_WINDOW_S = 0.8
 _INTERRUPT_ESCALATION_S = 5.0
@@ -460,6 +461,7 @@ class looplaneApp(App[RunResult | None]):
         self.runtimes = tuple(runtimes)
         self.runtime_models = runtime_models or {}
         self._previous_muse_config: CliConfig | None = None
+        self._muse_effort = "low"
         self._tool_verbose = False
         self.providers = tuple(providers)
         self.ollama_models = ollama_models
@@ -859,6 +861,8 @@ class looplaneApp(App[RunResult | None]):
         previous_runtime = self._runtime()
         previous_model = self.config.runtime_model
         self.config = selection.config
+        if self._uses_local_muse():
+            self._muse_effort = "low"
         current_runtime = self._runtime()
         context_changed = (
             current_runtime != previous_runtime or self.config.runtime_model != previous_model
@@ -1299,6 +1303,7 @@ class looplaneApp(App[RunResult | None]):
         provider = self.config.provider if runtime == "looplane-agent" else None
         if provider == "muse-local":
             selected = "muse-local/glimmer_1_5"
+            available = [(label, value) for label, value in available if value == selected]
             if self._previous_muse_config is not None:
                 previous = self._previous_muse_config
                 available.append((f"Back to {previous.model} · {previous.provider}", "muse-back"))
@@ -1430,7 +1435,7 @@ class looplaneApp(App[RunResult | None]):
             description=(
                 f"API provider for looplane-agent · active: {current or 'none'}. "
                 "Switching keeps the transcript and resets the model loop. "
-                "Re-selecting the active provider replaces its API key."
+                "Re-select a keyed provider to replace its API key."
             ),
             options=tuple(
                 InlineSelectorOption(
@@ -1461,7 +1466,13 @@ class looplaneApp(App[RunResult | None]):
             return
         provider = available[normalized][0]
         previous = self.config.provider
-        if provider == previous:
+        if provider == "muse-local":
+            from looplane import muse_local
+
+            if not muse_local.installed():
+                self.query_one("#status", Static).update("Muse Glimmer 1.5 is not installed")
+                return
+        if provider == previous and provider != "muse-local":
             # Re-selecting the active provider is how a present-but-invalid API key
             # gets replaced; without this the command was a dead end for exactly the
             # "my key stopped working" case (missing-key prompts never fire then).
@@ -1504,14 +1515,19 @@ class looplaneApp(App[RunResult | None]):
         # cached catalog so the session stays ready without a manual re-pick.
         import looplane.model_catalog as model_catalog
 
-        snapshot = model_catalog.snapshot(provider)
-        model = (
-            model_catalog.default_model(snapshot.models, provider)
-            if snapshot is not None and snapshot.models
-            else None
-        )
+        if provider == "muse-local":
+            model = muse_local.MODEL_ID
+        else:
+            snapshot = model_catalog.snapshot(provider)
+            model = (
+                model_catalog.default_model(snapshot.models, provider)
+                if snapshot is not None and snapshot.models
+                else None
+            )
         previous_config = self.config
-        self.config = self.config.model_copy(update={"provider": provider, "model": model})
+        self.config = self.config.model_copy(
+            update={"provider": provider, "model": model, "api_url": None}
+        )
         try:
             await self.aclose_resources()
             if not self._binding.current(token):
@@ -1522,6 +1538,9 @@ class looplaneApp(App[RunResult | None]):
             self.config = previous_config
             self.query_one("#status", Static).update(f"Provider switch failed: {exc}")
             return
+        if provider == "muse-local" and previous != provider:
+            self._previous_muse_config = previous_config
+            self._muse_effort = "low"
         await self._persist_default_config()
         if not self._binding.current(token):
             return
@@ -1826,7 +1845,7 @@ class looplaneApp(App[RunResult | None]):
         filtered = [
             (label, value)
             for label, value in available
-            if value is not None and value not in current_set
+            if value is not None and value not in current_set and value != "muse-local/glimmer_1_5"
         ]
         if not filtered:
             self._write_timeline("Fallback", desc + "\nNo additional models available.")
@@ -1934,7 +1953,26 @@ class looplaneApp(App[RunResult | None]):
             ),
         )
 
+    def _uses_local_muse(self) -> bool:
+        return self._runtime() == "looplane-agent" and self.config.provider == "muse-local"
+
     def _show_thinking_level_selector(self) -> None:
+        if self._uses_local_muse():
+            self._show_inline_selector(
+                command="thinking",
+                title="Muse Glimmer 1.5 · Local (Metal)",
+                description="Choose reasoning effort for this local session only.",
+                options=tuple(
+                    InlineSelectorOption(
+                        level,
+                        level.title(),
+                        "Default" if level == "low" else "",
+                        level == self._muse_effort,
+                    )
+                    for level in _MUSE_EFFORTS
+                ),
+            )
+            return
         current = self.config.thinking_level or "medium"
         levels = (
             ("auto", "Auto", "Adjust per turn based on prompt complexity"),
@@ -2451,8 +2489,16 @@ class looplaneApp(App[RunResult | None]):
         )
         self.query_one("#status", Static).update(f"Permission mode · {mode.value}")
 
+    @work(exclusive=True, group="configuration")
     async def _apply_thinking_command(self, requested: str) -> None:
         normalized = requested.strip().casefold()
+        if self._uses_local_muse():
+            if normalized not in _MUSE_EFFORTS:
+                self.query_one("#status", Static).update("Usage: /thinking [low|medium|high]")
+                return
+            self._muse_effort = normalized
+            self.query_one("#status", Static).update(f"Muse Local · thinking level · {normalized}")
+            return
         if normalized not in SUPPORTED_THINKING_LEVELS:
             choices = "|".join(sorted(SUPPORTED_THINKING_LEVELS))
             self.query_one("#status", Static).update(f"Usage: /thinking [{choices}]")
@@ -2518,7 +2564,11 @@ class looplaneApp(App[RunResult | None]):
                 if not muse_local.installed():
                     self.query_one("#status", Static).update("Muse Glimmer 1.5 is not installed")
                     return
-                if old.provider == "muse-local" and old.model == muse_local.MODEL_ID:
+                if (
+                    old.provider == "muse-local"
+                    and old.model == muse_local.MODEL_ID
+                    and old.api_url is None
+                ):
                     return
                 updates = {"provider": "muse-local", "model": muse_local.MODEL_ID, "api_url": None}
             try:
@@ -2530,6 +2580,7 @@ class looplaneApp(App[RunResult | None]):
                 return
             if old.provider != "muse-local":
                 self._previous_muse_config = old
+                self._muse_effort = "low"
             self.config = old.model_copy(update=updates)
             await self._persist_default_config()
             if not self._binding.current(token):
@@ -3215,7 +3266,9 @@ class looplaneApp(App[RunResult | None]):
                 self.config.runtime_model if self._uses_native_conversation() else self.config.model
             ),
             api_url=self.config.api_url,
-            thinking_level=self.config.thinking_level,
+            thinking_level=self._muse_effort
+            if self._uses_local_muse()
+            else self.config.thinking_level,
             context_id=self._runtime_context_id,
             continuation_run_dir=(
                 self._active_agent_run_dir

@@ -596,6 +596,11 @@ class ChatRuntimeFactory:
             experimental_subscription=self.experimental_subscription,
         )
         local = request.provider == "muse-local"
+        if local:
+            from looplane.muse_model import MuseModel
+
+            if isinstance(selected_model, MuseModel):
+                selected_model.set_effort(request.thinking_level)
         reviewer = None if local else self.model_selection.build_review_model(request.provider)
         if request.continuation_run_dir is not None:
             run_root_for_call: Path = request.continuation_run_dir.parent

@@ -295,6 +295,20 @@ looplane --provider openai-codex --model <supported-codex-model> \
 
 looplane creates its own credential for that path. It does not read `~/.codex`, Claude Code, Pi, OpenCode, OMP, or other CLI credential files.
 
+### Muse Glimmer 1.5 on Apple Silicon
+
+With a trusted local installation in `~/muse-glimmer-test/meta/` containing
+`serve.sh` and `metal-int4-text/model.pte`, launch `looplane` and select Muse
+in `/provider` or Ctrl+L. The launcher must accept `PORT=11441` and
+`--context 16384` and serve `glimmer_1_5` on loopback. No API key is needed.
+The first task starts the Metal server. Use `/thinking medium` or
+`/thinking high` to change the default `low` in this session.
+
+Looplane keeps the server warm for five idle minutes across launches.
+Set `LOOPLANE_MUSE_KEEP_ALIVE` before launch to change the idle time in
+seconds (1–86400), or set it to 0 to stop a newly launched server on exit.
+An already running server keeps its own lifetime.
+
 ## External Coding Runtimes
 
 External runtimes are opt-in local delegation. The child CLI edits only the disposable clone; looplane independently audits the path-bounded patch and runs the declared final verification.

@@ -217,6 +217,18 @@ looplane --provider openai-codex --model <supported-codex-model> \
 
 looplane 會為該路徑建立自己的 credential。它不會讀取 `~/.codex`、Claude Code、Pi、OpenCode、OMP 或其他 CLI 的 credential 檔案。
 
+### 在 Apple Silicon 使用 Muse Glimmer 1.5
+
+本機須已在 `~/muse-glimmer-test/meta/` 安裝可信任的 `serve.sh` 與
+`metal-int4-text/model.pte`。啟動腳本須接受 `PORT=11441` 和 `--context 16384`，
+並在本機回環位址提供 `glimmer_1_5`。開啟 `looplane`，用 `/provider` 或 Ctrl+L
+選 Muse，第一個任務會自動啟動 Metal 服務，無須 API 金鑰。推理預設為 `low`，
+可用 `/thinking medium` 或 `/thinking high` 調整本次工作階段的推理強度。
+
+關閉 Looplane 後仍可重用模型，預設閒置五分鐘後釋放。啟動前可用
+`LOOPLANE_MUSE_KEEP_ALIVE` 指定閒置秒數（1–86400），設為 0 則在結束
+Looplane 時關閉這次啟動的服務。已在執行的服務沿用原本的設定。
+
 ## External Coding Runtimes / 外部 Coding Runtime
 
 外部 runtime 是明確 opt-in 的本機 delegation。子 CLI 只編輯 disposable clone；looplane 獨立審計 path-bounded patch 並執行宣告的 final verification。

@@ -12,6 +12,7 @@ from looplane import muse_local as muse
 def local(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("BASH_ENV", "/unexpected")
+    monkeypatch.setenv("LOOPLANE_MUSE_KEEP_ALIVE", "0")
     monkeypatch.setattr(muse, "_process", None)
     launcher = Mock()
     launcher.return_value.poll.return_value = None
@@ -81,3 +82,62 @@ async def test_missing_install(monkeypatch, local):
     with pytest.raises(RuntimeError, match="Missing"):
         await muse.ensure_started()
     local.assert_not_called()
+
+
+@pytest.mark.parametrize("value", ["-1", "1.2", "forever", "86401", "0.0"])
+def test_invalid_keep_alive(monkeypatch, value):
+    monkeypatch.setenv("LOOPLANE_MUSE_KEEP_ALIVE", value)
+    with pytest.raises(ValueError, match="KEEP_ALIVE"):
+        muse._keep_alive()
+
+
+async def test_lease_pins_existing_server_even_on_cancellation(monkeypatch, local):
+    root = muse._root()
+    root.mkdir(parents=True)
+    monkeypatch.setattr(muse, "installed", lambda: True)
+    monkeypatch.setenv("LOOPLANE_MUSE_KEEP_ALIVE", "10")
+    _mock_list(monkeypatch, muse.MODEL_ID)
+    with muse._lock_file(".looplane-lease") as check:
+        with pytest.raises(RuntimeError, match="cancel"):
+            async with muse.lease() as endpoint:
+                assert endpoint == muse.BASE_URL
+                assert not muse._try_lock(check)
+                raise RuntimeError("cancel")
+        assert muse._try_lock(check)
+    local.assert_not_called()
+
+
+def test_worker_renews_during_inference_and_exits_on_idle(tmp_path, monkeypatch):
+    # Use a real worker with a fake shell child, never a model or listening socket.
+    import time
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(muse, "_process", None)
+    root = muse._root()
+    root.mkdir(parents=True)
+    (root / "serve.sh").write_text("echo ready > started; exec /bin/sleep 20\n")
+    with muse._lock_file(".looplane-lease") as request:
+        assert muse._try_lock(request, shared=True)
+        worker = muse._launch(1)
+        assert worker is not None
+        for _ in range(100):
+            if (root / "started").exists():
+                break
+            time.sleep(0.05)
+        assert (root / "started").exists()
+        assert muse._launch(1) is None
+        time.sleep(1.3)
+        assert worker.poll() is None
+    time.sleep(0.6)
+    # A second session starts before expiry and holds the lease past the original TTL.
+    with muse._lock_file(".looplane-lease") as followup:
+        assert muse._try_lock(followup, shared=True)
+        time.sleep(1.3)
+        assert worker.poll() is None
+    assert worker.wait(timeout=5) == 0
+    assert muse._process is None
+
+
+def test_default_idle_timeout(monkeypatch):
+    monkeypatch.delenv("LOOPLANE_MUSE_KEEP_ALIVE", raising=False)
+    assert muse._keep_alive() == 300
