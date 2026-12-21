@@ -16,6 +16,7 @@ SUPPORTED_PROVIDERS = frozenset(
         "anthropic",
         "gemini",
         "ollama",
+        "muse-local",
         "openai-codex",
         "openai-compatible",
         "workers-ai",

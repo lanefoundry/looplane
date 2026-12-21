@@ -217,6 +217,10 @@ def _model_from_env(
 
     force = dialect_flag if dialect_flag != "auto" else None
 
+    if provider == "muse-local":
+        from looplane.muse_model import MuseModel
+
+        return MuseModel(model, base_url)
     if provider == "openai-compatible":
         dialect = resolve_dialect(
             model,
@@ -591,6 +595,8 @@ class ChatRuntimeFactory:
             allow_custom_provider_endpoint=self.allow_custom_provider_endpoint,
             experimental_subscription=self.experimental_subscription,
         )
+        local = request.provider == "muse-local"
+        reviewer = None if local else self.model_selection.build_review_model(request.provider)
         if request.continuation_run_dir is not None:
             run_root_for_call: Path = request.continuation_run_dir.parent
             run_id_for_call: str | None = request.continuation_run_dir.name
@@ -611,8 +617,8 @@ class ChatRuntimeFactory:
                 allow_direct_repo_edit=self.edit_real_repo,
                 approval_policy=approval_policy,
                 permission_guard=self.permission_guard,
-                fallback_models=self.model_selection.build_fallback_models(),
-                review_model=self.model_selection.build_review_model(request.provider),
+                fallback_models=() if local else self.model_selection.build_fallback_models(),
+                review_model=reviewer,
                 sandbox_checks=_policy._effective_sandbox_checks(self.sandbox_checks),
                 sandbox_profile=self.initial_config.sandbox_profile,
                 sandbox_backend=self.initial_config.sandbox_backend,
@@ -622,9 +628,7 @@ class ChatRuntimeFactory:
                 event_sink=event_sink,
                 thinking_level=request.thinking_level,
             ),
-            ModelBundleResource(
-                selected_model, self.model_selection.build_review_model(request.provider)
-            ),
+            ModelBundleResource(selected_model, reviewer),
         )
 
     async def warmup(self, context_id: str | None) -> None:

@@ -178,7 +178,14 @@ def chat(
                 await runtime_factory.warmup(services.runtime.terminal_context_id(tui_app))
 
         runtimes = runtime_registry.runtime_options()
+        from looplane import muse_local
+
         runtime_models = runtime_registry.runtime_model_map()
+        if muse_local.installed():
+            runtime_models["looplane-agent"] = (
+                *runtime_models.get("looplane-agent", ()),
+                ("Muse Glimmer 1.5 · Local (Metal)", "muse-local/glimmer_1_5"),
+            )
         services.startup.mark("runtime_discovered")
 
         from looplane.terminal.app import TerminalDependencies

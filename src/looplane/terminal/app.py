@@ -459,6 +459,7 @@ class looplaneApp(App[RunResult | None]):
         self.runner_factory = runner_factory
         self.runtimes = tuple(runtimes)
         self.runtime_models = runtime_models or {}
+        self._previous_muse_config: CliConfig | None = None
         self._tool_verbose = False
         self.providers = tuple(providers)
         self.ollama_models = ollama_models
@@ -1296,10 +1297,16 @@ class looplaneApp(App[RunResult | None]):
 
         available = list(self.runtime_models.get(runtime, ()))
         provider = self.config.provider if runtime == "looplane-agent" else None
+        if provider == "muse-local":
+            selected = "muse-local/glimmer_1_5"
+            if self._previous_muse_config is not None:
+                previous = self._previous_muse_config
+                available.append((f"Back to {previous.model} · {previous.provider}", "muse-back"))
         snapshot = model_catalog.snapshot(provider) if provider is not None else None
         if snapshot is not None:
             self._merge_catalog_models(available, snapshot.models)
-        self._ensure_automatic_entry(available)
+        if provider != "muse-local":
+            self._ensure_automatic_entry(available)
         denied = model_catalog.denied_models(provider) if provider else {}
         if denied:
             ok = [(label, value) for label, value in available if value not in denied]
@@ -1340,7 +1347,7 @@ class looplaneApp(App[RunResult | None]):
         )
         # Always trigger a background refresh so denied models and stale
         # entries are cleared even when the catalog TTL hasn't expired yet.
-        if provider is not None:
+        if provider is not None and provider != "muse-local":
             self._refresh_model_catalog(provider)
 
     @work(exclusive=True, group="catalog-refresh")
@@ -1974,7 +1981,10 @@ class looplaneApp(App[RunResult | None]):
         event.stop()
         if event.selector is not self._active_selector:
             return
-        if event.selector.kind == "model":
+        if event.selector.kind == "model" and event.value not in {
+            "muse-back",
+            "muse-local/glimmer_1_5",
+        }:
             self._add_fallback_model(event.value)
 
     @on(InlineSelectorBlock.Selected)
@@ -1987,7 +1997,10 @@ class looplaneApp(App[RunResult | None]):
         self._close_inline_selector()
         if kind == "model":
             self._apply_model_command("auto" if value == _AUTOMATIC_MODEL else value)
-            if value != _AUTOMATIC_MODEL and self._runtime() == "looplane-agent":
+            if (
+                value not in {_AUTOMATIC_MODEL, "muse-back", "muse-local/glimmer_1_5"}
+                and self._runtime() == "looplane-agent"
+            ):
                 provider = self.config.provider
                 if provider:
                     import looplane.model_catalog as model_catalog
@@ -2469,6 +2482,67 @@ class looplaneApp(App[RunResult | None]):
         token = self._binding.capture()
         runtime = self._runtime()
         normalized = requested.strip()
+        if (
+            runtime == "looplane-agent"
+            and self.config.provider == "muse-local"
+            and normalized.casefold()
+            not in {
+                "muse",
+                "muse-local/glimmer_1_5",
+                "muse glimmer 1.5 · local (metal)",
+                "muse-back",
+            }
+        ):
+            self._show_provider_selector()
+            return
+        if runtime == "looplane-agent" and normalized.casefold() in {
+            "muse",
+            "muse-local/glimmer_1_5",
+            "muse glimmer 1.5 · local (metal)",
+            "muse-back",
+        }:
+            from looplane import muse_local
+
+            old = self.config
+            if normalized.casefold() == "muse-back":
+                if self._previous_muse_config is None:
+                    self.query_one("#status", Static).update("Choose a provider with /provider")
+                    return
+                previous = self._previous_muse_config
+                updates = {
+                    "provider": previous.provider,
+                    "model": previous.model,
+                    "api_url": previous.api_url,
+                }
+            else:
+                if not muse_local.installed():
+                    self.query_one("#status", Static).update("Muse Glimmer 1.5 is not installed")
+                    return
+                if old.provider == "muse-local" and old.model == muse_local.MODEL_ID:
+                    return
+                updates = {"provider": "muse-local", "model": muse_local.MODEL_ID, "api_url": None}
+            try:
+                await self.aclose_resources()
+            except Exception as exc:
+                self.query_one("#status", Static).update(f"Model switch failed: {exc}")
+                return
+            if not self._binding.current(token):
+                return
+            if old.provider != "muse-local":
+                self._previous_muse_config = old
+            self.config = old.model_copy(update=updates)
+            await self._persist_default_config()
+            if not self._binding.current(token):
+                return
+            self._refresh_context()
+            label = (
+                "Muse Glimmer 1.5 · Local (Metal)"
+                if self.config.provider == "muse-local"
+                else str(self.config.model)
+            )
+            self._write_timeline("Model switched", label)
+            self.query_one("#status", Static).update(f"Using model · {label}")
+            return
         if normalized.casefold() in {"auto", "automatic", "default"}:
             selected: str | None = None
         else:
