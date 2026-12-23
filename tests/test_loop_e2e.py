@@ -2238,6 +2238,44 @@ async def test_context_pressure_reminder_is_injected_once_before_next_model_requ
 
 
 @pytest.mark.asyncio
+async def test_read_after_compaction_returns_source(tiny_bug_repo: Path, tmp_path: Path) -> None:
+    task = make_task(
+        tiny_bug_repo,
+        limits=Limits(max_steps=5, wall_time_seconds=60, max_total_tokens=100),
+        verification=(VerificationCommand(name="check", argv=("git", "diff", "--check")),),
+    )
+    path = "src/tiny_python_bug/calculator.py"
+    model = ScriptedModel(
+        [
+            ModelTurn(
+                tool_calls=(ToolCall(name="read_file", arguments={"path": name}),),
+                usage=Usage(input_tokens=cost),
+            )
+            for name, cost in [
+                (path, 40),
+                ("src/tiny_python_bug/__init__.py", 45),
+                (path, 1),
+                (path, 1),
+            ]
+        ]
+        + [ModelTurn(content="Done.")]
+    )
+    runner = AgentRunner(task, model, tmp_path / "runs", allow_unsafe_local_exec=True)
+    result = await runner.run()
+    assert result.status == RunStatus.COMPLETED
+    assert any(
+        isinstance(item, InjectedContext) and item.source == "history_summary_fallback"
+        for item in model.calls[3][0]
+    )
+    reads = [
+        item
+        for item in model.calls[4][0]
+        if isinstance(item, ToolObservation) and item.name == "read_file"
+    ]
+    assert "left - right" in reads[-1].content
+
+
+@pytest.mark.asyncio
 async def test_history_summary_fallback_compacts_old_native_messages_once(
     tiny_bug_repo: Path, tmp_path: Path
 ) -> None:

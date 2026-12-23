@@ -1248,3 +1248,32 @@ new file mode 100644
     assert "final patch exceeds" in second_observation.error.lower()
     assert (tiny_bug_repo / "src" / "tiny_python_bug" / "first.py").is_file()
     assert not (tiny_bug_repo / "src" / "tiny_python_bug" / "second.py").exists()
+
+
+def test_read_detects_replacement_with_same_timestamp(tmp_path: Path) -> None:
+    executor = make_executor(tmp_path, allowed_paths=("*.py",))
+    path = tmp_path / "sample.py"
+    path.write_text("first")
+    stamp = path.stat().st_mtime_ns
+    assert "first" in executor.read_file("sample.py")
+    assert "unchanged" in executor.read_file("sample.py")
+    replacement = tmp_path / "new.py"
+    replacement.write_text("other")
+    os.utime(replacement, ns=(stamp, stamp))
+    replacement.replace(path)
+    assert "other" in executor.read_file("sample.py")
+
+
+def test_read_cache_reset_preserves_edit_guard(tiny_bug_repo: Path) -> None:
+    executor = make_executor(tiny_bug_repo)
+    name = "src/tiny_python_bug/calculator.py"
+    path = tiny_bug_repo / name
+    lines = path.read_text().splitlines(keepends=True)
+    assert executor.read_file(name, offset=0, limit=1).startswith("1\t" + lines[0])
+    assert executor.read_file(name, offset=1, limit=1).startswith("2\t" + lines[1])
+    assert "unchanged" in executor.read_file(name, offset=0, limit=1)
+    assert "left - right" in executor.read_file(name)
+    executor.files.reset_read_cache()
+    assert executor.read_file(name, offset=0, limit=1).startswith("1\t" + lines[0])
+    executor.replace_text(name, "left - right", "left + right")
+    assert "left + right" in path.read_text()

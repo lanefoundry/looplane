@@ -249,16 +249,28 @@ def render_task_request(
     base_sha: str,
     allowed_paths: Sequence[str],
     verification: Sequence[VerificationCommand],
+    workspace_context: str = "",
 ) -> str:
     """Render one task without implying that every request requires a patch or check."""
 
     paths = "\n".join(f"- {pattern}" for pattern in allowed_paths)
     checks = "\n".join(f"- {command.name}: {list(command.argv)!r}" for command in verification)
+    # Only omit facts present in full in the system message. Large workspace
+    # sections may have been truncated, and standalone callers have no section.
+    facts = (
+        f"[{WORKSPACE_STATE_CONTEXT_VERSION}]\nbase_sha: {base_sha}\n"
+        f"allowed_paths:\n{paths}\nverification_required_after_file_changes:\n{checks}\n"
+    )
+    if workspace_context.startswith(facts):
+        details = "Verification required after file changes: see workspace_state.\n"
+    else:
+        details = (
+            f"Base commit: {base_sha}\n"
+            f"Allowed paths:\n{paths}\n"
+            f"Verification required after file changes:\n{checks}\n"
+        )
     return (
-        f"Task: {instruction}\n"
-        f"Base commit: {base_sha}\n"
-        f"Allowed paths:\n{paths}\n"
-        f"Verification required after file changes:\n{checks}\n"
+        f"Task: {instruction}\n{details}"
         "Fulfill the request directly and inspect the repository only as needed. Modify files "
         "only when the request requires a change. Run a declared check before editing only when "
         "the user asked for it or when it is needed to reproduce or diagnose a requested code "

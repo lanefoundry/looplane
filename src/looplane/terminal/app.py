@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.metadata
 import json
+import os
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextlib import suppress
@@ -95,6 +96,7 @@ from looplane.terminal.events import (
     RunEventMessage as RunEventMessage,
 )
 from looplane.terminal.onboarding import OnboardingModal as OnboardingModal
+from looplane.terminal.performance import TurnPerformance
 from looplane.terminal.projection import (
     ActivityLine,
     AliasTool,
@@ -171,6 +173,7 @@ if TYPE_CHECKING:
     from looplane.provider_verification import VerificationResult
 
 _AUTOMATIC_MODEL = "__automatic__"
+_MUSE_EFFORTS = ("low", "medium", "high")
 _MCP_IMPORT_PREFIX = "import:"
 _IDLE_CONFIRM_WINDOW_S = 0.8
 _INTERRUPT_ESCALATION_S = 5.0
@@ -374,6 +377,7 @@ class looplaneApp(App[RunResult | None]):
     #empty-state { height: auto; padding: 2 1; color: $text-muted; }
     #secondary { height: auto; }
     #statusline { display: none; height: 1; padding: 0 2; color: $text-muted; }
+    #model-preview { display: none; height: auto; max-height: 3; padding: 0 2; }
     #status-row { height: 1; padding: 0 2; }
     #loading-indicator {
         display: none; width: 8; height: 1; min-height: 1; color: $primary;
@@ -459,6 +463,9 @@ class looplaneApp(App[RunResult | None]):
         self.runner_factory = runner_factory
         self.runtimes = tuple(runtimes)
         self.runtime_models = runtime_models or {}
+        self._previous_muse_config: CliConfig | None = None
+        self._muse_effort = "low"
+        self._tool_mode_override: str | None = None
         self._tool_verbose = False
         self.providers = tuple(providers)
         self.ollama_models = ollama_models
@@ -466,6 +473,7 @@ class looplaneApp(App[RunResult | None]):
         self.locked_provider = locked_provider
         self.conversation_store = conversation_store
         self.runner_warmup = runner_warmup
+        self._muse_warmup: asyncio.Task[None] | None = None
         self._runner: TuiRunner | None = None
         self._resource: TuiResource | None = None
         self._persistent_resources: list[TuiResource] = []
@@ -473,6 +481,7 @@ class looplaneApp(App[RunResult | None]):
         self._result: RunResult | None = None
         self.last_error: str | None = None
         self._agent_running = False
+        self._model_preview = ""
         self._projection_errors = 0
         self._generation = 0
         # ALLOW_SESSION lasts until this full-screen looplane process exits, including
@@ -492,6 +501,7 @@ class looplaneApp(App[RunResult | None]):
         self._turn_started_at: float | None = None
         self._last_turn_seconds: float | None = None
         self._stream_char_count = 0
+        self._performance: TurnPerformance | None = None
         self._session_usage = Usage()
         self._session_turns = 0
         self._runtime_capabilities = RuntimeCapabilities()
@@ -550,6 +560,7 @@ class looplaneApp(App[RunResult | None]):
                     markup=False,
                 )
             with Vertical(id="secondary"):
+                yield Static("", id="model-preview", markup=False)
                 yield Static("", id="statusline", markup=False)
                 with Horizontal(id="status-row"):
                     yield RuntimeLoadingIndicator(id="loading-indicator")
@@ -618,6 +629,40 @@ class looplaneApp(App[RunResult | None]):
         self._refresh_readiness()
         if self.runner_warmup is not None:
             self._binding.spawn(self.runner_warmup())
+            if not self.initial_prompt:
+                self._sync_muse_warmup()
+
+    def _sync_muse_warmup(self) -> None:
+        # The CLI opts into background startup. Embedded apps may supply only a runner.
+        if self.runner_warmup is None:
+            return
+        if self._muse_warmup is not None:
+            self._muse_warmup.cancel()
+            self._muse_warmup = None
+        if not self._uses_local_muse() or os.getenv("LOOPLANE_MUSE_WARMUP") == "0":
+            return
+        from looplane import muse_local
+
+        if self.config.model != muse_local.MODEL_ID or self.config.api_url not in (
+            None,
+            muse_local.BASE_URL,
+        ):
+            return
+
+        async def warm() -> None:
+            # Speculative only. Normal inference handles errors and retries on demand.
+            try:
+                if (
+                    not muse_local.installed()
+                    or await asyncio.to_thread(muse_local._memory_pressure) != 1
+                ):
+                    return
+                if self._uses_local_muse() and not self._agent_running:
+                    await muse_local.ensure_started()
+            except Exception:
+                return
+
+        self._muse_warmup = self._binding.spawn(warm())
 
     def on_resize(self, event: Resize) -> None:
         self.set_class(event.size.width < 70, "narrow")
@@ -858,6 +903,8 @@ class looplaneApp(App[RunResult | None]):
         previous_runtime = self._runtime()
         previous_model = self.config.runtime_model
         self.config = selection.config
+        if self._uses_local_muse():
+            self._muse_effort = "low"
         current_runtime = self._runtime()
         context_changed = (
             current_runtime != previous_runtime or self.config.runtime_model != previous_model
@@ -913,6 +960,9 @@ class looplaneApp(App[RunResult | None]):
         self._refresh_context()
         self._refresh_mode()
         self._refresh_readiness()
+        if previous_config.provider != self.config.provider:
+            self._tool_mode_override = None
+        self._sync_muse_warmup()
         scope = "Saved non-secret default" if selection.persist else "Using for this session"
         self.query_one("#status", Static).update(f"{scope} · {self._runtime()}")
         if self.initial_prompt and self._is_ready():
@@ -1296,10 +1346,17 @@ class looplaneApp(App[RunResult | None]):
 
         available = list(self.runtime_models.get(runtime, ()))
         provider = self.config.provider if runtime == "looplane-agent" else None
+        if provider == "muse-local":
+            selected = "muse-local/glimmer_1_5"
+            available = [(label, value) for label, value in available if value == selected]
+            if self._previous_muse_config is not None:
+                previous = self._previous_muse_config
+                available.append((f"Back to {previous.model} · {previous.provider}", "muse-back"))
         snapshot = model_catalog.snapshot(provider) if provider is not None else None
         if snapshot is not None:
             self._merge_catalog_models(available, snapshot.models)
-        self._ensure_automatic_entry(available)
+        if provider != "muse-local":
+            self._ensure_automatic_entry(available)
         denied = model_catalog.denied_models(provider) if provider else {}
         if denied:
             ok = [(label, value) for label, value in available if value not in denied]
@@ -1340,7 +1397,7 @@ class looplaneApp(App[RunResult | None]):
         )
         # Always trigger a background refresh so denied models and stale
         # entries are cleared even when the catalog TTL hasn't expired yet.
-        if provider is not None:
+        if provider is not None and provider != "muse-local":
             self._refresh_model_catalog(provider)
 
     @work(exclusive=True, group="catalog-refresh")
@@ -1423,7 +1480,7 @@ class looplaneApp(App[RunResult | None]):
             description=(
                 f"API provider for looplane-agent · active: {current or 'none'}. "
                 "Switching keeps the transcript and resets the model loop. "
-                "Re-selecting the active provider replaces its API key."
+                "Re-select a keyed provider to replace its API key."
             ),
             options=tuple(
                 InlineSelectorOption(
@@ -1454,7 +1511,13 @@ class looplaneApp(App[RunResult | None]):
             return
         provider = available[normalized][0]
         previous = self.config.provider
-        if provider == previous:
+        if provider == "muse-local":
+            from looplane import muse_local
+
+            if not muse_local.installed():
+                self.query_one("#status", Static).update("Muse Glimmer 1.5 is not installed")
+                return
+        if provider == previous and provider != "muse-local":
             # Re-selecting the active provider is how a present-but-invalid API key
             # gets replaced; without this the command was a dead end for exactly the
             # "my key stopped working" case (missing-key prompts never fire then).
@@ -1497,14 +1560,19 @@ class looplaneApp(App[RunResult | None]):
         # cached catalog so the session stays ready without a manual re-pick.
         import looplane.model_catalog as model_catalog
 
-        snapshot = model_catalog.snapshot(provider)
-        model = (
-            model_catalog.default_model(snapshot.models, provider)
-            if snapshot is not None and snapshot.models
-            else None
-        )
+        if provider == "muse-local":
+            model = muse_local.MODEL_ID
+        else:
+            snapshot = model_catalog.snapshot(provider)
+            model = (
+                model_catalog.default_model(snapshot.models, provider)
+                if snapshot is not None and snapshot.models
+                else None
+            )
         previous_config = self.config
-        self.config = self.config.model_copy(update={"provider": provider, "model": model})
+        self.config = self.config.model_copy(
+            update={"provider": provider, "model": model, "api_url": None}
+        )
         try:
             await self.aclose_resources()
             if not self._binding.current(token):
@@ -1515,9 +1583,15 @@ class looplaneApp(App[RunResult | None]):
             self.config = previous_config
             self.query_one("#status", Static).update(f"Provider switch failed: {exc}")
             return
+        if previous != provider:
+            self._tool_mode_override = None
+        if provider == "muse-local" and previous != provider:
+            self._previous_muse_config = previous_config
+            self._muse_effort = "low"
         await self._persist_default_config()
         if not self._binding.current(token):
             return
+        self._sync_muse_warmup()
         self._write_timeline(
             "Provider switched",
             f"{previous or 'none'} → {provider} · "
@@ -1819,7 +1893,7 @@ class looplaneApp(App[RunResult | None]):
         filtered = [
             (label, value)
             for label, value in available
-            if value is not None and value not in current_set
+            if value is not None and value not in current_set and value != "muse-local/glimmer_1_5"
         ]
         if not filtered:
             self._write_timeline("Fallback", desc + "\nNo additional models available.")
@@ -1927,7 +2001,63 @@ class looplaneApp(App[RunResult | None]):
             ),
         )
 
+    def _uses_local_muse(self) -> bool:
+        return self._runtime() == "looplane-agent" and self.config.provider == "muse-local"
+
+    def _current_tool_mode(self) -> str | None:
+        if self._runtime() != "looplane-agent":
+            return None
+        from looplane.tool_modes import resolve_mode
+
+        return self._tool_mode_override or resolve_mode(self.config.provider)
+
+    def _handle_tools_mode(self, requested: str | None) -> None:
+        current = self._current_tool_mode()
+        status = self.query_one("#status", Static)
+        if current is None:
+            status.update("/tools-mode requires the looplane-agent runtime")
+            return
+        modes = {
+            "fast": "Core tools with on-demand lookup"
+            + (" · low reasoning" if self._uses_local_muse() else ""),
+            "balanced": "Preload tools based on your request",
+            "full": "Load all available tools",
+        }
+        if requested:
+            mode = requested.strip().casefold()
+            if mode not in modes:
+                status.update("Usage: /tools-mode [fast|balanced|full]")
+                return
+            self._tool_mode_override = mode
+            status.update(f"Tool mode · {mode.title()} · {modes[mode]}")
+            return
+        self._show_inline_selector(
+            command="tools-mode",
+            title=f"Tool mode · {current.title()}",
+            description="Applies to the next turn until you switch provider or exit.",
+            options=tuple(
+                InlineSelectorOption(key, key.title(), detail, current == key)
+                for key, detail in modes.items()
+            ),
+        )
+
     def _show_thinking_level_selector(self) -> None:
+        if self._uses_local_muse():
+            self._show_inline_selector(
+                command="thinking",
+                title="Muse Glimmer 1.5 · Local (Metal)",
+                description="Choose reasoning effort for this local session only.",
+                options=tuple(
+                    InlineSelectorOption(
+                        level,
+                        level.title(),
+                        "Default" if level == "low" else "",
+                        level == self._muse_effort,
+                    )
+                    for level in _MUSE_EFFORTS
+                ),
+            )
+            return
         current = self.config.thinking_level or "medium"
         levels = (
             ("auto", "Auto", "Adjust per turn based on prompt complexity"),
@@ -1974,7 +2104,10 @@ class looplaneApp(App[RunResult | None]):
         event.stop()
         if event.selector is not self._active_selector:
             return
-        if event.selector.kind == "model":
+        if event.selector.kind == "model" and event.value not in {
+            "muse-back",
+            "muse-local/glimmer_1_5",
+        }:
             self._add_fallback_model(event.value)
 
     @on(InlineSelectorBlock.Selected)
@@ -1987,7 +2120,10 @@ class looplaneApp(App[RunResult | None]):
         self._close_inline_selector()
         if kind == "model":
             self._apply_model_command("auto" if value == _AUTOMATIC_MODEL else value)
-            if value != _AUTOMATIC_MODEL and self._runtime() == "looplane-agent":
+            if (
+                value not in {_AUTOMATIC_MODEL, "muse-back", "muse-local/glimmer_1_5"}
+                and self._runtime() == "looplane-agent"
+            ):
                 provider = self.config.provider
                 if provider:
                     import looplane.model_catalog as model_catalog
@@ -2001,6 +2137,8 @@ class looplaneApp(App[RunResult | None]):
             self._route_mcp_command(value)
         elif kind == "permissions":
             self._apply_permission_command(value)
+        elif kind == "tools-mode":
+            self._handle_tools_mode(value)
         elif kind == "thinking":
             self._apply_thinking_command(value)
         elif kind == "fallback":
@@ -2097,6 +2235,7 @@ class looplaneApp(App[RunResult | None]):
                         SlashCommand.STATUS,
                         SlashCommand.CONTEXT,
                         SlashCommand.USAGE,
+                        SlashCommand.PERF,
                         SlashCommand.PERMISSIONS,
                         SlashCommand.HELP,
                         SlashCommand.EXIT,
@@ -2160,6 +2299,7 @@ class looplaneApp(App[RunResult | None]):
             SlashCommand.STATUS,
             SlashCommand.CONTEXT,
             SlashCommand.USAGE,
+            SlashCommand.PERF,
             SlashCommand.PERMISSIONS,
             SlashCommand.HELP,
             SlashCommand.EXIT,
@@ -2253,6 +2393,9 @@ class looplaneApp(App[RunResult | None]):
                 f"{usage}\nRuntime context {self._runtime_context_id[:8]} · "
                 "isolated committed-HEAD workspace",
             )
+        elif command is SlashCommand.PERF:
+            detail = self._performance.render() if self._performance else "No turn measured yet."
+            self._write_timeline("Performance", detail)
         elif command is SlashCommand.USAGE:
             session = self._session_usage
             if session.total_tokens == 0:
@@ -2302,8 +2445,14 @@ class looplaneApp(App[RunResult | None]):
                 self._apply_permission_command(argument)
             else:
                 self._show_permissions_selector()
+        elif command is SlashCommand.TOOLS_MODE:
+            self._handle_tools_mode(argument)
         elif command is SlashCommand.THINKING:
-            if argument:
+            if self._uses_local_muse() and self._current_tool_mode() == "fast":
+                self.query_one("#status", Static).update(
+                    "Fast uses low reasoning. Switch to /tools-mode balanced or full to adjust it."
+                )
+            elif argument:
                 self._apply_thinking_command(argument)
             else:
                 self._show_thinking_level_selector()
@@ -2438,8 +2587,16 @@ class looplaneApp(App[RunResult | None]):
         )
         self.query_one("#status", Static).update(f"Permission mode · {mode.value}")
 
+    @work(exclusive=True, group="configuration")
     async def _apply_thinking_command(self, requested: str) -> None:
         normalized = requested.strip().casefold()
+        if self._uses_local_muse():
+            if normalized not in _MUSE_EFFORTS:
+                self.query_one("#status", Static).update("Usage: /thinking [low|medium|high]")
+                return
+            self._muse_effort = normalized
+            self.query_one("#status", Static).update(f"Muse Local · thinking level · {normalized}")
+            return
         if normalized not in SUPPORTED_THINKING_LEVELS:
             choices = "|".join(sorted(SUPPORTED_THINKING_LEVELS))
             self.query_one("#status", Static).update(f"Usage: /thinking [{choices}]")
@@ -2469,6 +2626,75 @@ class looplaneApp(App[RunResult | None]):
         token = self._binding.capture()
         runtime = self._runtime()
         normalized = requested.strip()
+        if (
+            runtime == "looplane-agent"
+            and self.config.provider == "muse-local"
+            and normalized.casefold()
+            not in {
+                "muse",
+                "muse-local/glimmer_1_5",
+                "muse glimmer 1.5 · local (metal)",
+                "muse-back",
+            }
+        ):
+            self._show_provider_selector()
+            return
+        if runtime == "looplane-agent" and normalized.casefold() in {
+            "muse",
+            "muse-local/glimmer_1_5",
+            "muse glimmer 1.5 · local (metal)",
+            "muse-back",
+        }:
+            from looplane import muse_local
+
+            old = self.config
+            if normalized.casefold() == "muse-back":
+                if self._previous_muse_config is None:
+                    self.query_one("#status", Static).update("Choose a provider with /provider")
+                    return
+                previous = self._previous_muse_config
+                updates = {
+                    "provider": previous.provider,
+                    "model": previous.model,
+                    "api_url": previous.api_url,
+                }
+            else:
+                if not muse_local.installed():
+                    self.query_one("#status", Static).update("Muse Glimmer 1.5 is not installed")
+                    return
+                if (
+                    old.provider == "muse-local"
+                    and old.model == muse_local.MODEL_ID
+                    and old.api_url is None
+                ):
+                    return
+                updates = {"provider": "muse-local", "model": muse_local.MODEL_ID, "api_url": None}
+            try:
+                await self.aclose_resources()
+            except Exception as exc:
+                self.query_one("#status", Static).update(f"Model switch failed: {exc}")
+                return
+            if not self._binding.current(token):
+                return
+            if old.provider != "muse-local":
+                self._previous_muse_config = old
+                self._muse_effort = "low"
+            self.config = old.model_copy(update=updates)
+            if old.provider != self.config.provider:
+                self._tool_mode_override = None
+            await self._persist_default_config()
+            if not self._binding.current(token):
+                return
+            self._refresh_context()
+            self._sync_muse_warmup()
+            label = (
+                "Muse Glimmer 1.5 · Local (Metal)"
+                if self.config.provider == "muse-local"
+                else str(self.config.model)
+            )
+            self._write_timeline("Model switched", label)
+            self.query_one("#status", Static).update(f"Using model · {label}")
+            return
         if normalized.casefold() in {"auto", "automatic", "default"}:
             selected: str | None = None
         else:
@@ -2648,6 +2874,7 @@ class looplaneApp(App[RunResult | None]):
         await self._persist_default_config()
         if not self._binding.current(token):
             return
+        self._sync_muse_warmup()
         self._write_timeline("Runtime switched", f"{previous} → {selected} · transcript retained")
         self._refresh_context()
         self._refresh_mode()
@@ -2668,6 +2895,7 @@ class looplaneApp(App[RunResult | None]):
 
     def _reset_runtime_context_tracking(self) -> None:
         self._binding.invalidate()
+        self._performance = None
         self._runtime_context_id = uuid4().hex
         self._native_session_has_context = False
         self._latest_context_telemetry = None
@@ -3023,6 +3251,7 @@ class looplaneApp(App[RunResult | None]):
     async def _run_agent(
         self, instruction: str, *, attachments: tuple[dict[str, str], ...] = ()
     ) -> None:
+        self._performance = None
         self._set_running(True)
         self._turn_started_at = self._dependencies.clock()
         self._last_turn_seconds = None
@@ -3131,6 +3360,7 @@ class looplaneApp(App[RunResult | None]):
                 instruction = self._ask_prompt(instruction)
         if not self._binding.current(token):
             return
+        tool_mode = self._current_tool_mode()
         request = TuiRunRequest(
             repository=self.repository,
             instruction=instruction,
@@ -3141,7 +3371,10 @@ class looplaneApp(App[RunResult | None]):
                 self.config.runtime_model if self._uses_native_conversation() else self.config.model
             ),
             api_url=self.config.api_url,
-            thinking_level=self.config.thinking_level,
+            tool_mode=tool_mode,
+            thinking_level=("low" if tool_mode == "fast" else self._muse_effort)
+            if self._uses_local_muse()
+            else self.config.thinking_level,
             context_id=self._runtime_context_id,
             continuation_run_dir=(
                 self._active_agent_run_dir
@@ -3150,6 +3383,8 @@ class looplaneApp(App[RunResult | None]):
             ),
             attachments=attachments,
         )
+        performance = TurnPerformance(request.model or request.provider or request.runtime)
+        self._performance = performance
         resource: TuiResource | None = None
         try:
             runner, resource = self.runner_factory(
@@ -3160,7 +3395,7 @@ class looplaneApp(App[RunResult | None]):
                     permission_mode=lambda: self._permission_mode,
                     always_allowed=self._mcp_tool_always_allowed,
                 ),
-                TextualEventSink(self._binding, generation),
+                TextualEventSink(self._binding, generation, performance),
             )
             self._runner = runner
             self._resource = resource
@@ -3261,6 +3496,7 @@ class looplaneApp(App[RunResult | None]):
                         "Switch to Ask for read-only conversation on a dirty repository."
                     )
         finally:
+            performance.finish()
             if resource is not None and not getattr(resource, "persistent", False):
                 try:
                     await resource.aclose()
@@ -3585,6 +3821,7 @@ class looplaneApp(App[RunResult | None]):
             self.query_one("#activity", RichLog).display = visible
 
     def _set_running(self, running: bool) -> None:
+        self._clear_model_preview()
         self._agent_running = running
         if running:
             self._interrupt_requested_at = None
@@ -3625,11 +3862,45 @@ class looplaneApp(App[RunResult | None]):
             return
         self.query_one("#send", Button).disabled = self._agent_running or not self._is_ready()
 
+    def _clear_model_preview(self) -> None:
+        if not self._model_preview:
+            return
+        self._model_preview = ""
+        self._stream_char_count = 0
+        if self.query("#model-preview"):
+            preview = self.query_one("#model-preview", Static)
+            preview.display = False
+            preview.update("")
+
+    def _preview_model_text(self, delta: object) -> None:
+        if not self._agent_running or not isinstance(delta, str) or not delta:
+            return
+        if not self._model_preview:
+            self._set_loading("Responding…", phase=LoadingPhase.RESPONDING)
+        self._stream_char_count += len(delta)
+        # Show only the wrapped tail. The completed message owns transcript rendering.
+        width = max(1, self.size.width - 4)
+        self._model_preview = (self._model_preview + delta)[-max(256, width * 4) :]
+        preview = self.query_one("#model-preview", Static)
+        lines = Text(self._model_preview).wrap(self.console, width)
+        preview.update(Text("\n").join(lines[-3:]))
+        preview.display = True
+
     @on(RunEventMessage)
     def event_received(self, message: RunEventMessage) -> None:
         if not self._binding.accepts(message) or not self.query("#messages"):
             return
         event = message.event
+        if event.event_type in {"model.queued", "model.dequeued"} and event.sequence == 0:
+            if self._agent_running:
+                label = "Waiting for Muse…" if event.event_type == "model.queued" else "Thinking…"
+                self._set_loading(label, phase=LoadingPhase.REQUESTING)
+            return
+        if event.event_type == "model.delta":
+            self._preview_model_text(event.data.get("text"))
+            return
+        if event.event_type.startswith(("model.", "run.")):
+            self._clear_model_preview()
         if isinstance(event, TextDeltaEvent) or (
             isinstance(event, ExternalAgentEvent) and event.event_type == "message" and event.text
         ):

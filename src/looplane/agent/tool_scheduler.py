@@ -216,6 +216,7 @@ async def execute_prepared_tool_call(
     publish_changes: InvokeSkill | None = None,
     async_dispatch: AsyncToolDispatch | None = None,
     execute_memory: ExecuteMemoryTool | None = None,
+    search_catalog: Callable[[], Sequence[ToolDefinition]] | None = None,
     deadline: float,
 ) -> ToolObservation:
     call = prepared.call
@@ -239,6 +240,10 @@ async def execute_prepared_tool_call(
         observation = await dispatch(call, deadline=deadline)
     elif call.name in ("save_memory", "recall_memory") and execute_memory is not None:
         observation = await blocking(execute_memory, call)
+    elif call.name == "tool_search" and search_catalog is not None:
+        from looplane.agent.tool_search import search
+
+        observation = search(call, search_catalog())
     elif async_dispatch is not None and is_async_tool(call.name):
         observation = await async_dispatch.execute(call)
     else:
@@ -335,12 +340,17 @@ async def prepare_read_only_batch(
     return ReadOnlyBatch(tuple(calls))
 
 
+# Bound simultaneous filesystem scans and pending work in the shared thread pool.
+_MAX_PARALLEL_READS = 8
+
+
 async def execute_read_only_batch(
     calls: Sequence[PreparedToolCall],
     *,
     execute: ExecutePreparedCall,
     emit: EventEmitter,
     deadline: float,
+    cancel_requested: asyncio.Event | None = None,
 ) -> list[ToolObservation]:
     if len(calls) > 1:
         await emit(
@@ -349,16 +359,39 @@ async def execute_read_only_batch(
             tool_call_ids=[prepared.call.tool_call_id for prepared in calls],
             mode="read_only_parallel",
         )
-    tasks = [asyncio.create_task(execute(prepared, deadline=deadline)) for prepared in calls]
+
+    async def run(prepared: PreparedToolCall) -> ToolObservation:
+        if cancel_requested is None or not cancel_requested.is_set():
+            return await execute(prepared, deadline=deadline)
+        # Pair every approved call with an observation, even if it never started.
+        skipped = ToolObservation(
+            tool_call_id=prepared.call.tool_call_id,
+            name=prepared.call.name,
+            ok=False,
+            error="cancelled before execution",
+        )
+        await emit("tool.completed", **skipped.model_dump(exclude={"content"}))
+        return skipped
+
+    active: dict[asyncio.Task[ToolObservation], int] = {}
+    results: dict[int, ToolObservation] = {}
+    next_index = 0
     try:
-        observations = await asyncio.gather(*tasks)
-        return list(observations)
+        while next_index < len(calls) or active:
+            while next_index < len(calls) and len(active) < _MAX_PARALLEL_READS:
+                task = asyncio.create_task(run(calls[next_index]))
+                active[task] = next_index
+                next_index += 1
+            done, _ = await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                index = active.pop(task)
+                results[index] = task.result()
+        return [results[i] for i in range(len(calls))]
     finally:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        for task in active:
+            task.cancel()
+        if active:
+            await asyncio.gather(*active, return_exceptions=True)
         if len(calls) > 1:
             await emit(
                 "tool.batch_completed",

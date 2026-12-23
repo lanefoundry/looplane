@@ -295,6 +295,70 @@ looplane --provider openai-codex --model <supported-codex-model> \
 
 looplane creates its own credential for that path. It does not read `~/.codex`, Claude Code, Pi, OpenCode, OMP, or other CLI credential files.
 
+### Turn performance
+
+Run `/perf` during or after a turn for a snapshot. The native runner reports
+time to the first nonblank streamed preview, queue time when observed, and
+tool activity with overlapping calls counted once. Effective tok/s divides
+reported output (including reasoning) by completed request time, including
+queueing, input processing and retries. A dash means unavailable or no
+reported cache hits. The snapshot resets each turn. Use `/usage` for totals.
+
+### Tool modes
+
+In the native agent, use `/tools-mode` to select a mode for the next turn.
+The selection lasts until you switch providers or exit.
+
+- `fast` starts with core coding tools and uses low reasoning on Muse.
+- `balanced` also preloads tools based on the request, using local rules
+  for memory, web, delegation, GitHub, and explicit tool names.
+- `full` sends all available tools.
+
+Muse defaults to Balanced. Other providers default to Full. In Fast and
+Balanced, `tool_search` can add up to five matching tools on the next turn.
+This can cost an extra inference and invalidate cached input. Discovery
+does not grant execution permission. Compaction can require a new search.
+
+Set `LOOPLANE_TOOL_MODE=fast|balanced|full` (choose one value) to change
+the startup default. Legacy `LOOPLANE_TOOL_SEARCH=1` selects Fast and
+`0` selects Full when no mode is specified.
+
+### Muse Glimmer 1.5 on Apple Silicon
+
+With a trusted local installation in `~/muse-glimmer-test/meta/` containing
+`serve.sh` and `metal-int4-text/model.pte`, launch `looplane` and select Muse
+in `/provider` or Ctrl+L. The launcher must accept `PORT=11441` and
+`--context 16384` and serve `glimmer_1_5` on loopback. No API key is needed.
+The first task starts Metal if needed. Use `/thinking medium` or
+`/thinking high` to change the default `low` in this session.
+
+Looplane keeps the server warm for five idle minutes across launches.
+Set `LOOPLANE_MUSE_KEEP_ALIVE` before launch to change the idle time in
+seconds (1–86400), or set it to 0 to stop a newly launched server on exit.
+An already running server keeps its own lifetime.
+
+When macOS reports warning or critical memory pressure, Looplane limits
+idle time to 60 or 15 seconds respectively. At launch these pressure levels
+also limit prefix snapshots to 4 or 2 via `--prefix-cache-entries`. The
+watchdog waits for active requests to finish. Externally managed servers
+keep their own settings.
+
+For a text-only turn, start the request with `No tools:` or `不用工具：`.
+The Muse TUI previews public output while the model generates it. The local
+server may buffer text when tool definitions are present. After edits the
+agent can hand off declared checks to Looplane for approval and verification.
+
+When memory pressure is normal, opening the TUI with Muse selected or switching
+to Muse can start Metal in the background without a test prompt. Disable this
+with `LOOPLANE_MUSE_WARMUP=0`. Looplane sessions for the same user take turns
+per Muse request. Waiting is cancellable and order is not guaranteed.
+
+Fast and Balanced automatically omit tools for standalone greetings and
+recognized concept questions. Use Full to keep tools available. An explicit
+request such as `Read seats.js and seats.test.js. Fix available in seats.js.`
+can trigger approved reads before inference (up to three small files, 2 KiB
+each, 4 KiB source budget). Set `LOOPLANE_MUSE_PREFETCH=0` to disable this.
+
 ## External Coding Runtimes
 
 External runtimes are opt-in local delegation. The child CLI edits only the disposable clone; looplane independently audits the path-bounded patch and runs the declared final verification.

@@ -30,9 +30,11 @@ class SlashCommand(StrEnum):
     COMPACT = "compact"
     CONTEXT = "context"
     USAGE = "usage"
+    PERF = "perf"
     REMEMBER = "remember"
     PERMISSIONS = "permissions"
     THINKING = "thinking"
+    TOOLS_MODE = "tools-mode"
     SKILL = "skill"
     ADD = "add"
     REMOVE = "remove"
@@ -265,6 +267,7 @@ DEFAULT_COMMANDS: Final[tuple[CommandMetadata, ...]] = (
     ),
     CommandMetadata(SlashCommand.CONTEXT, "Inspect conversation context usage."),
     CommandMetadata(SlashCommand.USAGE, "Show token usage for this session."),
+    CommandMetadata(SlashCommand.PERF, "Show current or latest turn timings and token usage."),
     CommandMetadata(
         SlashCommand.REMEMBER,
         "Persist a user or project memory for future prompt context.",
@@ -282,6 +285,12 @@ DEFAULT_COMMANDS: Final[tuple[CommandMetadata, ...]] = (
         "Adjust or disable extended thinking.",
         ArgumentExpectation.OPTIONAL,
         "off|minimal|low|medium|high|xhigh|max",
+    ),
+    CommandMetadata(
+        SlashCommand.TOOLS_MODE,
+        "Choose how the native agent loads tools for this session.",
+        ArgumentExpectation.OPTIONAL,
+        "fast|balanced|full",
     ),
     CommandMetadata(
         SlashCommand.SKILL,

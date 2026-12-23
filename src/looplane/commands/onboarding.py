@@ -40,6 +40,15 @@ ONBOARDING_PROVIDERS = (
 )
 
 
+def onboarding_providers() -> tuple[tuple[str, str], ...]:
+    """Discover the local model at setup time, keeping existing provider numbers stable."""
+    from looplane import muse_local
+
+    if muse_local.installed():
+        return (*ONBOARDING_PROVIDERS, ("muse-local", "Muse Glimmer 1.5 · Local (Metal)"))
+    return ONBOARDING_PROVIDERS
+
+
 def _fetch_ollama_models() -> tuple[str, ...]:
     """Return bounded model names from the fixed loopback Ollama discovery endpoint."""
 
@@ -95,7 +104,8 @@ def _discover_local_ollama_models(*, services: CommandServices) -> tuple[str, ..
 
 def _choose_provider(*, current: str | None, ollama_models: tuple[str, ...]) -> str:
     typer.secho("\nFirst-time setup", bold=True)
-    for index, (slug, label) in enumerate(ONBOARDING_PROVIDERS, 1):
+    providers = onboarding_providers()
+    for index, (slug, label) in enumerate(providers, 1):
         detail = ""
         if slug == "ollama":
             detail = (
@@ -104,7 +114,7 @@ def _choose_provider(*, current: str | None, ollama_models: tuple[str, ...]) -> 
                 else "  (local service not detected)"
             )
         typer.echo(f"  {index}  {label}{detail}")
-    slugs = [slug for slug, _ in ONBOARDING_PROVIDERS]
+    slugs = [slug for slug, _ in providers]
     preferred = current if current in slugs else ("ollama" if ollama_models else slugs[1])
     default_index = slugs.index(preferred) + 1
     while True:
@@ -117,6 +127,10 @@ def _choose_provider(*, current: str | None, ollama_models: tuple[str, ...]) -> 
 
 
 def _choose_model(*, provider: str, current: str | None, ollama_models: tuple[str, ...]) -> str:
+    if provider == "muse-local":
+        from looplane import muse_local
+
+        return muse_local.MODEL_ID
     if provider == "ollama" and ollama_models:
         choices = list(dict.fromkeys(([current] if current else []) + list(ollama_models)))
         typer.secho("\nChoose a model", bold=True)
@@ -155,7 +169,7 @@ def _interactive_setup(
         provider = _choose_provider(current=current.provider, ollama_models=ollama_models)
     else:
         provider = locked_provider
-        label = dict(ONBOARDING_PROVIDERS).get(provider, provider)
+        label = dict(onboarding_providers()).get(provider, provider)
         typer.secho("\nFirst-time setup", bold=True)
         typer.echo(f"  Provider  {label}")
     prior_model = current.model if current.provider == provider else None
@@ -164,12 +178,13 @@ def _interactive_setup(
         current=prior_model,
         ollama_models=ollama_models,
     )
-    api_url = current.api_url if current.provider == provider else None
+    api_url = current.api_url if current.provider == provider and provider != "muse-local" else None
     configured = CliConfig(
         runtime="looplane-agent",
         provider=provider,
         model=model,
         api_url=api_url,
+        thinking_level=current.thinking_level,
         deny_rules=current.deny_rules,
         allow_rules=current.allow_rules,
         sandbox_profile=current.sandbox_profile,
@@ -242,6 +257,11 @@ def configure(
             resolved_fallbacks = tuple(fallback_model)
         else:
             resolved_fallbacks = current.fallback_models
+        if provider == "muse-local":
+            from looplane import muse_local
+
+            model = muse_local.MODEL_ID
+            clear_api_url = True
         updated = CliConfig(
             runtime="looplane-agent",
             runtime_model=None,
@@ -253,6 +273,7 @@ def configure(
                 else (api_url if api_url is not None else current.api_url)
             ),
             fallback_models=resolved_fallbacks,
+            thinking_level=current.thinking_level,
             deny_rules=current.deny_rules,
             allow_rules=current.allow_rules,
             sandbox_profile=current.sandbox_profile,

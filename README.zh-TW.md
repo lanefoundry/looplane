@@ -217,6 +217,53 @@ looplane --provider openai-codex --model <supported-codex-model> \
 
 looplane 會為該路徑建立自己的 credential。它不會讀取 `~/.codex`、Claude Code、Pi、OpenCode、OMP 或其他 CLI 的 credential 檔案。
 
+### 單輪效能
+
+在任務中或結束後輸入 `/perf` 查看當下統計。原生執行器顯示首次收到非空白串流文字的等待時間、
+有排隊時的等待秒數，以及工具執行時間（並行重疊部分只計一次）。有效速率以回報的輸出 token
+（含推理）除以已完成請求的總時間，包含排隊、處理輸入及重試。破折號代表缺少資料或未回報快取命中。
+每輪重新計算，累計用量請用 `/usage`。
+
+### 工具模式
+
+在原生代理輸入 `/tools-mode` 開啟選單，或直接輸入下列指令。設定從下一輪生效，切換供應商或退出後重設。
+
+- `/tools-mode fast` 先載入常用開發工具。Muse 使用 low 推理。
+- `/tools-mode balanced` 依照本輪需求，用本機規則預載記憶、網頁、子代理、GitHub 或明確點名的工具。
+- `/tools-mode full` 載入全部可用工具。
+
+Muse 預設 Balanced，其他供應商預設 Full。Fast 和 Balanced 可用 `tool_search` 每次補查最多五項工具，可能多花一輪推論並使快取失效。查找不會增加執行權限。歷史壓縮後可能需要重新查找。
+
+可在啟動前設定 `LOOPLANE_TOOL_MODE` 為 `fast`、`balanced` 或 `full`。未指定模式時，舊設定 `LOOPLANE_TOOL_SEARCH=1` 對應 Fast，`0` 對應 Full。
+
+### 在 Apple Silicon 使用 Muse Glimmer 1.5
+
+本機須已在 `~/muse-glimmer-test/meta/` 安裝可信任的 `serve.sh` 與
+`metal-int4-text/model.pte`。啟動腳本須接受 `PORT=11441` 和 `--context 16384`，
+並在本機回環位址提供 `glimmer_1_5`。開啟 `looplane`，用 `/provider` 或 Ctrl+L
+選 Muse，第一個任務會在需要時自動啟動 Metal 服務，無須 API 金鑰。推理預設為 `low`，
+可用 `/thinking medium` 或 `/thinking high` 調整本次工作階段的推理強度。
+
+關閉 Looplane 後仍可重用模型，預設閒置五分鐘後釋放。啟動前可用
+`LOOPLANE_MUSE_KEEP_ALIVE` 指定閒置秒數（1–86400），設為 0 則在結束
+Looplane 時關閉這次啟動的服務。已在執行的服務沿用原本的設定。
+
+macOS 記憶體壓力達警告或危急時，Looplane 會將自管服務的閒置上限縮短為 60 或 15 秒，
+並在啟動時透過 `--prefix-cache-entries` 將快取快照數量限制為 4 或 2。
+正在推論時不會因閒置而回收，外部服務維持原設定。
+
+若只想討論，請以 `不用工具：` 或 `No tools:` 開頭。這一輪 Muse 不會呼叫工具，
+終端會逐段顯示公開回覆。一般開發任務帶有工具定義，本機服務可能等到回合結束才傳回文字。
+編輯完成後，Muse 可直接交給 Looplane 依照原有權限執行指定驗證。
+
+記憶體壓力正常時，以 Muse 開啟互動介面或切換到 Muse 可在背景啟動 Metal，不送測試提示。
+設定 `LOOPLANE_MUSE_WARMUP=0` 可停用。同一使用者的 Looplane 工作階段會逐次排隊使用 Muse，
+等待時可以取消，順序不保證先到先執行。
+
+Fast 和 Balanced 會對獨立問候及可辨識的概念題自動省略工具，Full 則保留工具。
+明確要求如「讀取 seats.js 和 seats.test.js，修正 seats.js」時，可在推論前依原有權限預讀
+最多三個小檔案，單檔上限 2 KiB，原始檔案總預算 4 KiB。設定 `LOOPLANE_MUSE_PREFETCH=0` 可停用。
+
 ## External Coding Runtimes / 外部 Coding Runtime
 
 外部 runtime 是明確 opt-in 的本機 delegation。子 CLI 只編輯 disposable clone；looplane 獨立審計 path-bounded patch 並執行宣告的 final verification。

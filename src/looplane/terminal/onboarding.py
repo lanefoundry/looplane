@@ -13,6 +13,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Select, Static
 
 import looplane.runtime_registry as runtime_registry
+from looplane import muse_local
 from looplane.cli_config import CliConfig
 from looplane.terminal.status_widgets import RuntimeLoadingIndicator
 from looplane.terminal.types import LoadingPhase as LoadingPhase
@@ -150,6 +151,14 @@ class OnboardingModal(ModalScreen[TuiConfigurationSelection | None]):
                     classes="hint",
                 )
                 with VerticalScroll(id="overview-list"):
+                    if self.locked_provider in (None, "muse-local") and "muse-local" in dict(
+                        self.providers
+                    ):
+                        yield Button(
+                            self._provider_label("muse-local"),
+                            id="overview-muse-local",
+                            classes="overview-entry",
+                        )
                     for configured in self._configured_native_providers():
                         icon = self._status_icon(configured)
                         yield Button(
@@ -283,7 +292,7 @@ class OnboardingModal(ModalScreen[TuiConfigurationSelection | None]):
         self.query_one("#provider-label", Label).display = looplane_runtime
         self.query_one("#provider", Select).display = looplane_runtime
         runtime_model = self.query_one("#runtime-model", Select)
-        external_options = self.runtime_models.get(runtime, ())
+        external_options = () if looplane_runtime else self.runtime_models.get(runtime, ())
         select_options = tuple(
             (label, value or _AUTOMATIC_MODEL) for label, value in external_options
         ) or (("Automatic", _AUTOMATIC_MODEL),)
@@ -302,7 +311,10 @@ class OnboardingModal(ModalScreen[TuiConfigurationSelection | None]):
             not looplane_runtime and not external_options
         )
         adapter = runtime_registry.RUNTIME_REGISTRY.get(runtime)
-        if adapter is None:
+        local = looplane_runtime and provider == "muse-local"
+        if local:
+            hint = "Muse Glimmer 1.5 runs locally on Metal. No API key required."
+        elif adapter is None:
             hint = ""
         elif looplane_runtime:
             hint = "looplane owns the model loop; API keys remain in environment variables."
@@ -317,9 +329,10 @@ class OnboardingModal(ModalScreen[TuiConfigurationSelection | None]):
                 "your provider keys stay in its config."
             )
         self.query_one("#runtime-hint", Static).update(hint)
-        self.query_one("#connection-next", Button).display = looplane_runtime
-        self.query_one("#connection-use-once", Button).display = not looplane_runtime
-        self.query_one("#connection-save", Button).display = not looplane_runtime
+        needs_setup = looplane_runtime and not local
+        self.query_one("#connection-next", Button).display = needs_setup
+        self.query_one("#connection-use-once", Button).display = not needs_setup
+        self.query_one("#connection-save", Button).display = not needs_setup
 
     def _sync_model_controls(self) -> None:
         looplane_runtime = self._active_runtime == "looplane-agent"
@@ -605,7 +618,9 @@ class OnboardingModal(ModalScreen[TuiConfigurationSelection | None]):
 
     def _dismiss_native_runtime(self, *, persist: bool) -> None:
         provider = self._active_provider or self._initial_provider()
-        if self.defer_model:
+        if provider == "muse-local":
+            model = muse_local.MODEL_ID
+        elif self.defer_model:
             model = (
                 self.current.model
                 if self.current.provider == provider
@@ -624,7 +639,11 @@ class OnboardingModal(ModalScreen[TuiConfigurationSelection | None]):
         if model is not None and (not model.isprintable() or "\x00" in model):
             self.query_one("#setup-error", Static).update("Enter a printable model ID.")
             return
-        api_url = self.current.api_url if self.current.provider == provider else None
+        api_url = (
+            self.current.api_url
+            if self.current.provider == provider and provider != "muse-local"
+            else None
+        )
         self.dismiss(
             TuiConfigurationSelection(
                 config=CliConfig(
@@ -633,6 +652,7 @@ class OnboardingModal(ModalScreen[TuiConfigurationSelection | None]):
                     provider=provider,
                     model=model,
                     api_url=api_url,
+                    thinking_level=self.current.thinking_level,
                 ),
                 persist=persist,
             )
@@ -653,6 +673,11 @@ class OnboardingModal(ModalScreen[TuiConfigurationSelection | None]):
         if button_id == "overview-add":
             await self._goto_step("connection")
             return
+        if button_id == "overview-muse-local":
+            self.query_one("#runtime", Select).value = "looplane-agent"
+            self.query_one("#provider", Select).value = "muse-local"
+            await self._goto_step("connection")
+            return
         if button_id.startswith("overview-"):
             self._active_provider = button_id.removeprefix("overview-")
             await self._goto_step("credential")
@@ -661,7 +686,10 @@ class OnboardingModal(ModalScreen[TuiConfigurationSelection | None]):
             await self._advance_from_connection()
             return
         if button_id in {"connection-use-once", "connection-save"}:
-            self._dismiss_external_runtime(persist=button_id == "connection-save")
+            if self._active_runtime == "looplane-agent" and self._active_provider == "muse-local":
+                self._dismiss_native_runtime(persist=button_id == "connection-save")
+            else:
+                self._dismiss_external_runtime(persist=button_id == "connection-save")
             return
         if button_id in {"credential-continue", "credential-skip"}:
             self._submit_credential(skip_verification=button_id == "credential-skip")

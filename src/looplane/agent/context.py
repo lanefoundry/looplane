@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -283,6 +284,7 @@ def initial_messages(
         start_dir=Path.cwd(),
     )
     request = render_task_request(
+        workspace_context=workspace_context,
         instruction=task.instruction,
         base_sha=base_sha,
         allowed_paths=task.allowed_paths,
@@ -438,11 +440,32 @@ def workspace_context_reminder(
     return ContextUpdate(tuple(additions), tuple(events))
 
 
+def _visible_provider_values(messages: Sequence[ConversationItem]) -> dict[str, str | None]:
+    """Latest visible value per source in this turn. Multi-item sources are ambiguous."""
+    values: dict[str, str | None] = {}
+    current: set[str] = set()
+    for message in reversed(messages):
+        if isinstance(message, Message) and message.role == "user":
+            break
+        if not isinstance(message, InjectedContext) or not message.source.startswith(
+            "context_provider:"
+        ):
+            current.clear()
+            continue
+        if message.source in current:
+            values[message.source] = None
+        elif message.source not in values:
+            values[message.source] = message.content
+            current.add(message.source)
+    return values
+
+
 async def runtime_context_providers(
     task: TaskContract,
     provider_runner: ContextProviderRunner,
     blocking_call: BlockingCall,
     *,
+    messages: Sequence[ConversationItem] = (),
     run_id: str,
     sequence: int,
     step: int,
@@ -470,18 +493,29 @@ async def runtime_context_providers(
             )
         )
         return ContextUpdate(tuple(additions), tuple(events))
+    if not items:
+        return ContextUpdate()
+    visible = _visible_provider_values(messages)
+    counts = Counter(item.source for item in items)
+    injected: list[str] = []
     for item in items:
+        source = f"context_provider:{item.source}"
+        # Never equate two source names that could have been truncated for display.
+        if (
+            counts[item.source] == 1
+            and len(source.encode()) <= 128
+            and visible.get(source) == item.content
+        ):
+            continue
         additions.append(
-            InjectedContext(
-                source=bounded_text(f"context_provider:{item.source}", 128).rstrip(),
-                content=item.content,
-            )
+            InjectedContext(source=bounded_text(source, 128).rstrip(), content=item.content)
         )
-    if items:
+        injected.append(item.source)
+    if injected:
         events.append(
             ContextEvent(
                 "context_provider.injected",
-                {"sources": [item.source for item in items], "items": len(items)},
+                {"sources": injected, "items": len(injected)},
             )
         )
     return ContextUpdate(tuple(additions), tuple(events))

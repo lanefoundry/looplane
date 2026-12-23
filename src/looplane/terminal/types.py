@@ -66,6 +66,7 @@ class TuiRunRequest:
     continuation_run_dir: Path | None = None
     thinking_level: str | None = None
     attachments: tuple[dict[str, str], ...] = ()
+    tool_mode: str | None = None
 
 
 RunnerFactory = Callable[

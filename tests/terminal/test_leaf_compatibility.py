@@ -68,11 +68,15 @@ def test_request_defaults_frozen_fields_and_pickle_compatibility() -> None:
         "continuation_run_dir",
         "thinking_level",
         "attachments",
+        "tool_mode",
     ]
     assert request.mode == "agent"
     assert request.context_id is None
     assert request.continuation_run_dir is None
     assert request.thinking_level is None
+    assert request.tool_mode is None
+    selected = dataclasses.replace(request, tool_mode="balanced")
+    assert pickle.loads(pickle.dumps(selected)) == selected
     with pytest.raises(dataclasses.FrozenInstanceError):
         request.mode = "ask"
     assert pickle.loads(pickle.dumps(request)) == request
