@@ -7,6 +7,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 
 from looplane.execution.capture import bounded_text
 from looplane.policy import PathPolicyError, SafePathPolicy
@@ -26,56 +27,34 @@ class ReadLimits:
 
 
 _READ_CACHE_MAX_ENTRIES = 100
-_READ_CACHE_MAX_BYTES = 25 * 1024 * 1024
+_ReadKey = tuple[str, int | None, int | None]
+_FileStamp = tuple[int, int, int, int, int]
+
+
+def _stamp(info: os.stat_result) -> _FileStamp:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 class _ReadCache:
-    """LRU dedup cache keyed by (path, offset, limit) with mtime validation."""
+    """Remember only which file ranges have already been shown to the model."""
 
-    def __init__(
-        self,
-        max_entries: int = _READ_CACHE_MAX_ENTRIES,
-        max_bytes: int = _READ_CACHE_MAX_BYTES,
-    ) -> None:
-        self._entries: OrderedDict[tuple[str, int | None, int | None], tuple[float, str]] = (
-            OrderedDict()
-        )
-        self._max_entries = max_entries
-        self._max_bytes = max_bytes
-        self._total_bytes = 0
+    def __init__(self) -> None:
+        self._entries: OrderedDict[_ReadKey, _FileStamp] = OrderedDict()
+        self._lock = Lock()
 
-    def get(self, path: str, offset: int | None, limit: int | None, mtime: float) -> str | None:
-        key = (path, offset, limit)
-        entry = self._entries.get(key)
-        if entry is None:
-            return None
-        cached_mtime, content = entry
-        if cached_mtime != mtime:
-            del self._entries[key]
-            self._total_bytes -= len(content)
-            return None
-        self._entries.move_to_end(key)
-        return content
+    def seen(self, key: _ReadKey, stamp: _FileStamp) -> bool:
+        with self._lock:
+            if self._entries.get(key) != stamp:
+                return False
+            self._entries.move_to_end(key)
+            return True
 
-    def put(
-        self,
-        path: str,
-        offset: int | None,
-        limit: int | None,
-        mtime: float,
-        content: str,
-    ) -> None:
-        key = (path, offset, limit)
-        old = self._entries.pop(key, None)
-        if old is not None:
-            self._total_bytes -= len(old[1])
-        self._entries[key] = (mtime, content)
-        self._total_bytes += len(content)
-        while self._total_bytes > self._max_bytes or len(self._entries) > self._max_entries:
-            if not self._entries:
-                break
-            _, evicted = self._entries.popitem(last=False)
-            self._total_bytes -= len(evicted[1])
+    def put(self, key: _ReadKey, stamp: _FileStamp) -> None:
+        with self._lock:
+            self._entries[key] = stamp
+            self._entries.move_to_end(key)
+            if len(self._entries) > _READ_CACHE_MAX_ENTRIES:
+                self._entries.popitem(last=False)
 
 
 class WorkspaceFiles:
@@ -94,6 +73,10 @@ class WorkspaceFiles:
         self.read_limits = read_limits
         self.output_limits = output_limits
         self.bound = bound
+        self._read_cache = _ReadCache()
+
+    def reset_read_cache(self) -> None:
+        # A read in flight can finish against its old cache without repopulating this one.
         self._read_cache = _ReadCache()
 
     def walk(self, root: Path) -> Iterator[Path]:
@@ -140,13 +123,15 @@ class WorkspaceFiles:
         if not target.is_file():
             raise ToolExecutionError(f"not a regular file: {path}")
         relative = target.relative_to(self.workspace).as_posix()
-        mtime = target.stat().st_mtime
-        cached = self._read_cache.get(relative, offset, limit, mtime)
-        if cached is not None:
+        cache = self._read_cache
+        key = (relative, offset, limit)
+        stamp = _stamp(target.stat())
+        if cache.seen(key, stamp):
             return f"(file unchanged since last read)\n{relative}"
 
         with target.open("rb") as handle:
             data = handle.read(self.read_limits.max_read_bytes + 1)
+            stable = stamp == _stamp(os.fstat(handle.fileno()))
         byte_truncated = len(data) > self.read_limits.max_read_bytes
         visible = data[: self.read_limits.max_read_bytes]
         text = visible.decode("utf-8", errors="replace")
@@ -162,14 +147,14 @@ class WorkspaceFiles:
             if end < total or byte_truncated:
                 remaining = total - end if not byte_truncated else "?"
                 result += f"\n... {remaining} more lines below ..."
-            self._read_cache.put(relative, offset, limit, mtime, result)
-            return self.bound(result, self.output_limits.max_output_chars)
-
-        numbered = [f"{i + 1}\t{line}" for i, line in enumerate(text.splitlines(keepends=True))]
-        result = "".join(numbered)
-        if not byte_truncated:
-            self.versions.record(relative, visible)
-        if byte_truncated:
-            result += f"\n... file truncated at {self.read_limits.max_read_bytes} bytes ..."
-        self._read_cache.put(relative, offset, limit, mtime, result)
-        return self.bound(result, self.output_limits.max_output_chars)
+        else:
+            numbered = [f"{i + 1}\t{line}" for i, line in enumerate(text.splitlines(keepends=True))]
+            result = "".join(numbered)
+            if not byte_truncated:
+                self.versions.record(relative, visible)
+            if byte_truncated:
+                result += f"\n... file truncated at {self.read_limits.max_read_bytes} bytes ..."
+        output = self.bound(result, self.output_limits.max_output_chars)
+        if stable:
+            cache.put(key, stamp)
+        return output

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TypeVar
@@ -16,10 +17,12 @@ from looplane.agent import (
     memory_dispatch,
     memory_extraction,
     model_calls,
+    muse_intent,
     publish_dispatch,
     skill_dispatch,
     subagent_dispatch,
     tool_scheduler,
+    tool_search,
 )
 from looplane.agent.checkpoints import (
     RunPersistence,
@@ -88,7 +91,7 @@ from looplane.contracts import (
     VerificationCommand,
     VerificationOutcome,
 )
-from looplane.events import EventSink, EventWriter, atomic_write_json
+from looplane.events import EventSink, EventWriter, RunEvent, atomic_write_json
 from looplane.execution.capture import bounded_text
 from looplane.execution.environment import sanitized_subprocess_env
 from looplane.execution.local_process import run_local_process as run_bounded_command
@@ -96,7 +99,7 @@ from looplane.hooks import HookDecision, HookEventName, HookRunner, load_project
 from looplane.mcp_client import load_native_mcp_server_configs
 from looplane.models import ModelProvider, ProviderError, ProviderErrorKind
 from looplane.permissions import PermissionGuard
-from looplane.policy import SafePathPolicy
+from looplane.policy import PathPolicyError, SafePathPolicy
 from looplane.prompts import (
     CODING_AGENT_PROMPT_VERSION,
     prune_tool_result_items,
@@ -108,6 +111,7 @@ from looplane.session import (
     SessionPhase,
     SessionValidationError,
 )
+from looplane.tool_modes import resolve_mode
 from looplane.tooling.executor import ToolExecutor
 from looplane.tooling.types import ToolExecutionError
 from looplane.workspace.local_git import LocalGitWorkspace, WorkspacePreparationError
@@ -136,6 +140,9 @@ BUDGET_REMINDER_THRESHOLDS = (0.5, 0.8)
 
 class AgentRunner:
     """Run one bounded task and persist an auditable artifact bundle."""
+
+    _use_tool_search = False
+    _text_only = False
 
     # Dependency seams are explicit, not an attribute proxy or mutable module registry.
     _tool_executor_factory = staticmethod(ToolExecutor)
@@ -235,9 +242,42 @@ class AgentRunner:
         enable_host_publication: bool = True,
         subagent_models: Mapping[str, ModelProvider] | None = None,
         thinking_level: str | None = None,
+        tool_mode: str | None = None,
         initial_messages: tuple[ConversationItem, ...] | None = None,
     ) -> None:
         self.task = task
+        self.tool_mode = resolve_mode(model.provider_name, tool_mode)
+        local = model.provider_name == "muse-local"
+        # Explicit text mode remains available on follow-ups. Never guess the intent
+        # of a short reply that may depend on prior actions or on an attachment.
+        self._text_only = local and (
+            task.instruction.lstrip()
+            .casefold()
+            .startswith(("不用工具：", "不用工具:", "no tools:"))
+            or (
+                self.tool_mode != "full"
+                and not continuation
+                and initial_messages is None
+                and not task.attachments
+                and muse_intent.is_conversational(task.instruction)
+            )
+        )
+        self._prefetch_paths = (
+            muse_intent.explicit_read_paths(task.instruction)
+            if local
+            and not self._text_only
+            and initial_messages is None
+            and not task.attachments
+            and os.getenv("LOOPLANE_MUSE_PREFETCH") != "0"
+            else ()
+        )
+        self._use_tool_search = self.tool_mode != "full" and not self._text_only
+        # Continuation restores the original task. Plan from the incoming turn instead.
+        self._preload = (
+            tool_search.plan(task.instruction) if self.tool_mode == "balanced" else frozenset()
+        )
+        if self.tool_mode == "fast" and model.provider_name == "muse-local":
+            thinking_level = "low"
         self._thinking_level = thinking_level
         self._forked_messages = initial_messages
         self.model_retry_delay = self._retry_delay
@@ -872,7 +912,7 @@ class AgentRunner:
             self.task,
             self._context_state,
             base_sha,
-            provider_tools=self._provider_tool_definitions() if self._executor is not None else (),
+            provider_tools=self._visible_tools() if self._executor is not None else (),
             workspace=self._executor.workspace if self._executor is not None else None,
             run_dir=self.run_dir,
             allow_direct_repo_edit=self.allow_direct_repo_edit,
@@ -908,7 +948,17 @@ class AgentRunner:
         if self._forked_messages is not None or not self._enable_subagent_dispatch:
             defs = (*defs, subagent_dispatch.yield_result_definition())
         defs = (*defs, *memory_dispatch.memory_tool_definitions())
+        if self._use_tool_search:
+            defs = (*defs, tool_search.SEARCH)
         return defs
+
+    def _visible_tools(self) -> tuple[ToolDefinition, ...]:
+        if self._text_only:
+            return ()
+        definitions = self._provider_tool_definitions()
+        if not self._use_tool_search:
+            return definitions
+        return tool_search.visible(definitions, self._state.messages, self._preload)
 
     def _can_publish_changes(self) -> bool:
         return self._enable_host_publication and self._forked_messages is None
@@ -1102,6 +1152,9 @@ class AgentRunner:
             summary,
             *self._state.messages[plan.end :],
         ]
+        # The original source may no longer be visible. Keep edit version guards intact.
+        if self._executor is not None:
+            self._executor.files.reset_read_cache()
         self._context_state.history_summary_fallback_applied = True
         self._context_state.history_summary_fallback_at = len(self._state.messages)
         if summary.content:
@@ -1177,6 +1230,7 @@ class AgentRunner:
             self.task,
             self._context_provider_runner,
             self._run_blocking_safely,
+            messages=self._state.messages,
             run_id=self.run_id,
             sequence=self._persistence.sequence,
             step=self._state.step,
@@ -1239,16 +1293,55 @@ class AgentRunner:
         return await model_calls.complete_model_or_cancel(
             self.model,
             self._state.messages,
-            self._provider_tool_definitions(),
+            self._visible_tools(),
             self._cancel_requested,
             remaining,
         )
 
     async def _complete_model_with_retry(self, deadline: float) -> ModelTurn | None:
+        sink = self._external_event_sink
+        if self.model.provider_name == "muse-local" and getattr(
+            sink, "supports_model_deltas", False
+        ):
+            from looplane.muse_model import preview_sink, queue_sink
+
+            async def queued(waiting: bool) -> None:
+                await sink.emit(
+                    RunEvent(
+                        event_type="model.queued" if waiting else "model.dequeued",
+                        task_id=self.task.task_id,
+                        run_id=self.run_id,
+                        sequence=0,
+                        data={"step": self._state.step},
+                    )
+                )
+
+            async def preview(text: str) -> None:
+                # Transient display only. The durable log records the completed turn once.
+                await sink.emit(
+                    RunEvent(
+                        event_type="model.delta",
+                        task_id=self.task.task_id,
+                        run_id=self.run_id,
+                        sequence=0,
+                        data={"text": text, "step": self._state.step},
+                    )
+                )
+
+            queue_token = queue_sink.set(queued)
+            token = preview_sink.set(preview)
+            try:
+                return await self._request_turn(deadline)
+            finally:
+                preview_sink.reset(token)
+                queue_sink.reset(queue_token)
+        return await self._request_turn(deadline)
+
+    async def _request_turn(self, deadline: float) -> ModelTurn | None:
         return await model_calls.complete_model_with_retry(
             self._model_calls,
             self._state,
-            tool_definitions=self._provider_tool_definitions,
+            tool_definitions=self._visible_tools,
             cancel_requested=self._cancel_requested,
             remaining=self._remaining,
             deadline=deadline,
@@ -1275,6 +1368,57 @@ class AgentRunner:
         timeout_seconds: float | None = None,
     ) -> tuple[str, tuple[str, ...]]:
         return await completion.collect_patch(self.run_dir, self._executor, timeout_seconds)
+
+    async def _prefetch_files(self, deadline: float) -> None:
+        """Run explicitly requested small reads through the normal tool pipeline."""
+        assert self._executor is not None
+        budget = min(4096, self.task.limits.max_tool_output_bytes)
+        for path in self._prefetch_paths:
+            if self._cancel_requested.is_set() or budget <= 0:
+                break
+            self._remaining(deadline)
+            call = ToolCall(
+                name="read_file", arguments={"path": path}, provider_metadata={"origin": "prefetch"}
+            )
+            if tool_scheduler.fingerprint(call) == self._state.last_fingerprint:
+                continue
+            prepared = await self._prepare_scheduled_call(call)
+            if prepared.decision == ApprovalDecision.CANCEL:
+                self.request_cancel()
+                return
+            if self._cancel_requested.is_set():
+                return
+            if prepared.decision == ApprovalDecision.DENY:
+                await self._event("prefetch.denied", tool_call_id=call.tool_call_id)
+                continue
+            try:
+                policy = self._executor.policy
+                target = policy.resolve(path)
+                skip = (
+                    target != policy.workspace_root / path
+                    or not target.is_file()
+                    or target.stat().st_size > min(2048, budget)
+                )
+            except (OSError, PathPolicyError, RuntimeError):
+                skip = True
+            if skip:
+                await self._event("prefetch.skipped", tool_call_id=call.tool_call_id)
+                continue
+            observation = await self._execute_scheduled_call(prepared, deadline=deadline)
+            budget -= len(observation.content.encode("utf-8"))
+            # Use the same call/result pair as a normal read, retaining origin
+            # metadata for audit and keeping file contents out of system policy.
+            self._state.messages.extend(
+                [
+                    Message(
+                        role="assistant",
+                        tool_calls=(call,),
+                        provider_metadata={"origin": "prefetch"},
+                    ),
+                    observation,
+                ]
+            )
+            await self._checkpoint(RunStatus.INSPECTING, last_tool="read_file", prefetch=True)
 
     async def _prepare_tool_call(
         self, call: ToolCall
@@ -1320,6 +1464,7 @@ class AgentRunner:
             invoke_skill=self._execute_invoke_skill if self._skills else None,
             publish_changes=self._execute_publish_changes,
             execute_memory=self._execute_memory_tool,
+            search_catalog=self._provider_tool_definitions if self._use_tool_search else None,
             deadline=deadline,
         )
         await verification.finish_manual_check(check, observation, call.tool_call_id)
@@ -1429,7 +1574,11 @@ class AgentRunner:
             for call, request_id in calls
         )
         return await tool_scheduler.execute_read_only_batch(
-            prepared, execute=self._execute_scheduled_call, emit=self._event, deadline=deadline
+            prepared,
+            execute=self._execute_scheduled_call,
+            emit=self._event,
+            deadline=deadline,
+            cancel_requested=self._cancel_requested,
         )
 
     async def _finish(
@@ -1625,6 +1774,9 @@ class AgentRunner:
                 await self._checkpoint(RunStatus.INSPECTING)
                 final_summary = ""
 
+            if self._prefetch_paths and (not self._resume_ready or self._is_continuation_turn):
+                await self._prefetch_files(deadline)
+
             while (self._state.step - self._turn_start_step) < self.task.limits.max_steps:
                 if self._cancel_requested.is_set():
                     return await self._finish(
@@ -1697,6 +1849,12 @@ class AgentRunner:
                 self._wall_time_phase = "model request"
                 turn = await self._complete_model_with_retry(deadline)
                 self._wall_time_phase = "task execution"
+                if self._text_only and turn is not None and turn.tool_calls:
+                    return await self._finish(
+                        status=RunStatus.FAILED,
+                        terminal_reason="unexpected_tool_call",
+                        summary="Tools are disabled for this turn.",
+                    )
                 if turn is None:
                     return await self._finish(
                         status=RunStatus.CANCELLED,
@@ -1789,9 +1947,7 @@ class AgentRunner:
                                 continue
                             if exc_str.startswith("unknown_tool:"):
                                 unknown_name = exc_str.removeprefix("unknown_tool:")
-                                available = ", ".join(
-                                    sorted(t.name for t in self._provider_tool_definitions())
-                                )
+                                available = ", ".join(sorted(t.name for t in self._visible_tools()))
                                 observation = ToolObservation(
                                     tool_call_id=call.tool_call_id,
                                     name=call.name,
@@ -1876,11 +2032,11 @@ class AgentRunner:
                                 deadline=deadline,
                             )
                             self._state.messages.extend(observations)
-                            for completed_call, _request_id in batch:
-                                await self._checkpoint(
-                                    RunStatus.IMPLEMENTING,
-                                    last_tool=completed_call.name,
-                                )
+                            # The entire batch is already in history. Persist that state once.
+                            await self._checkpoint(
+                                RunStatus.IMPLEMENTING,
+                                last_tool=batch[-1][0].name,
+                            )
                             processed = len(batch)
                             if deferred_denial is not None:
                                 denied_call, denied_observation = deferred_denial

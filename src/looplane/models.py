@@ -742,6 +742,9 @@ class OpenAICompatibleModel:
             max_retries=0,
         )
 
+    async def _create_completion(self, request: dict[str, Any]) -> Any:
+        return await self._client.chat.completions.create(**request)
+
     async def complete(
         self,
         messages: Sequence[ConversationItem],
@@ -789,7 +792,7 @@ class OpenAICompatibleModel:
         )
         self.last_cache_trace = provider_cache_trace(self.provider_name, request)
         try:
-            response = await self._client.chat.completions.create(**request)
+            response = await self._create_completion(request)
         except (APIConnectionError, APITimeoutError, APIStatusError) as exc:
             status_code = getattr(exc, "status_code", None)
             response_value = getattr(exc, "response", None)
@@ -836,8 +839,14 @@ class OpenAICompatibleModel:
         if inband_tools and calls:
             finish_reason = "tool_calls"
         content = message.content
-        if not content:
+        if not content and self.provider_name != "muse-local":
             content = _reasoning_text(message) or content
+        if not content and not calls and self.provider_name == "muse-local":
+            raise ProviderError(
+                "Muse returned no visible text or tool calls",
+                kind=ProviderErrorKind.RETRYABLE,
+                provider_name=self.provider_name,
+            )
         return ModelTurn(
             content=content,
             tool_calls=calls,

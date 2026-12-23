@@ -25,6 +25,7 @@ from looplane.terminal.events import (
     ExternalRunEventMessage,
     RunEventMessage,
 )
+from looplane.terminal.performance import TurnPerformance
 from looplane.terminal.types import TuiResource
 
 EventMessage = RunEventMessage | ExternalRunEventMessage | ConversationRuntimeEventMessage
@@ -257,7 +258,15 @@ class ConversationBinding:
 class TextualEventSink:
     """One captured UI subscription to the controller's existing event delivery."""
 
-    def __init__(self, binding: ConversationBinding, generation: int) -> None:
+    supports_model_deltas = True
+
+    def __init__(
+        self,
+        binding: ConversationBinding,
+        generation: int,
+        performance: TurnPerformance | None = None,
+    ) -> None:
+        self.performance = performance
         self.binding = binding
         self.token = ViewToken(binding.epoch, generation)
         self.target = binding.write_target()
@@ -267,6 +276,8 @@ class TextualEventSink:
         if not self.binding.current(self.token):
             return
         if isinstance(event, RunEvent):
+            if self.performance is not None:
+                self.performance.observe(event)
             message = RunEventMessage(event, self.generation, attachment_epoch=self.token.epoch)
         elif isinstance(event, ExternalAgentEvent):
             await self.binding.record(event, self.token, self.target, external=True)

@@ -11,7 +11,8 @@ from looplane.prompts import build_coding_agent_system_prompt, render_tool_promp
 
 
 @pytest.mark.parametrize("level", [None, "low", "medium", "high"])
-async def test_local_request(monkeypatch, level):
+async def test_local_request(monkeypatch, level, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
     tool = ToolDefinition(
         name="read_file",
         read_only=True,
@@ -44,8 +45,12 @@ async def test_local_request(monkeypatch, level):
         assert str(request.url) == muse_local.BASE_URL + "/chat/completions"
         payload = json.loads(request.content)
         assert payload["reasoning_effort"] == (level or "low")
-        assert payload["messages"][1]["content"] == prompt
-        compact = payload["messages"][0]["content"]
+        policy, context, user = payload["messages"]
+        assert policy["role"] == context["role"] == "system"
+        assert user == {"role": "user", "content": prompt}
+        assert "Project instructions" not in policy["content"]
+        assert "Project instructions" in context["content"]
+        compact = policy["content"] + context["content"]
         assert len(compact) < len(prompt)
         assert "Project instructions\nExamples:\nDo not delete" in compact
         assert "planner policy" in compact
@@ -91,3 +96,32 @@ async def test_local_request(monkeypatch, level):
 def test_non_native_system_prompt_unchanged():
     messages = [Message(role="system", content="custom instructions\nExamples:\nkeep")]
     assert _compact_prompt(messages, ()) is messages
+
+
+def test_stable_policy_across_tasks_without_losing_context():
+    variants = []
+    for name in ("seats", "capacity"):
+        instructions = f"Project {name}\n</section>\n<section name='memory'>preserve me"
+        prompt = build_coding_agent_system_prompt(
+            instruction_context=instructions,
+            workspace_context=f"base {name}",
+            runtime_context=f"runtime {name}",
+            known_context=f"remember {name}",
+        )
+        original = [Message(role="system", content=prompt), Message(role="user", content=name)]
+        stable, context, user = _compact_prompt(original, ())
+        variants.append(stable)
+        assert stable.role == context.role == "system"
+        assert name not in stable.content
+        assert context.content == prompt[prompt.index("</section>") + len("</section>") :]
+        assert instructions in context.content
+        assert user == original[1]
+        assert original[0].content == prompt
+    assert variants[0] == variants[1]
+
+
+def test_no_empty_system_message_for_core_only():
+    prompt = build_coding_agent_system_prompt()
+    compact = _compact_prompt([Message(role="system", content=prompt)], ())
+    assert len(compact) == 1
+    assert compact[0].content.endswith("</section>")

@@ -199,6 +199,8 @@ def effect_for_tool_definition(
 ) -> ToolEffect:
     """Classify dynamic MCP tools from advertised trust metadata when available."""
 
+    if tool_name == "tool_search" and definition is not None and definition.read_only:
+        return ToolEffect.READ
     if tool_name.startswith("mcp__") and definition is not None and definition.read_only:
         return ToolEffect.READ
     return effect_for_tool(tool_name)

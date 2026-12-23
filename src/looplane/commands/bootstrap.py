@@ -595,12 +595,15 @@ class ChatRuntimeFactory:
             allow_custom_provider_endpoint=self.allow_custom_provider_endpoint,
             experimental_subscription=self.experimental_subscription,
         )
+        from looplane.tool_modes import resolve_mode
+
+        mode = resolve_mode(request.provider, request.tool_mode)
         local = request.provider == "muse-local"
         if local:
             from looplane.muse_model import MuseModel
 
             if isinstance(selected_model, MuseModel):
-                selected_model.set_effort(request.thinking_level)
+                selected_model.set_effort("low" if mode == "fast" else request.thinking_level)
         reviewer = None if local else self.model_selection.build_review_model(request.provider)
         if request.continuation_run_dir is not None:
             run_root_for_call: Path = request.continuation_run_dir.parent
@@ -618,6 +621,7 @@ class ChatRuntimeFactory:
                 run_root_for_call,
                 run_id=run_id_for_call,
                 continuation=continuation,
+                tool_mode=mode,
                 allow_unsafe_local_exec=self.unsafe_local_exec,
                 allow_direct_repo_edit=self.edit_real_repo,
                 approval_policy=approval_policy,

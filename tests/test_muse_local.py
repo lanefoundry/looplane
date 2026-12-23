@@ -14,6 +14,7 @@ def local(tmp_path, monkeypatch):
     monkeypatch.setenv("BASH_ENV", "/unexpected")
     monkeypatch.setenv("LOOPLANE_MUSE_KEEP_ALIVE", "0")
     monkeypatch.setattr(muse, "_process", None)
+    monkeypatch.setattr(muse, "_memory_pressure", lambda: 1)
     launcher = Mock()
     launcher.return_value.poll.return_value = None
     monkeypatch.setattr(muse.subprocess, "Popen", launcher)
@@ -141,3 +142,47 @@ def test_worker_renews_during_inference_and_exits_on_idle(tmp_path, monkeypatch)
 def test_default_idle_timeout(monkeypatch):
     monkeypatch.delenv("LOOPLANE_MUSE_KEEP_ALIVE", raising=False)
     assert muse._keep_alive() == 300
+
+
+@pytest.mark.parametrize(("pressure", "entries", "limit"), [(2, "4", 60), (4, "2", 15)])
+def test_pressure_limits_managed_cache_and_idle(monkeypatch, local, pressure, entries, limit):
+    monkeypatch.setattr(muse, "_memory_pressure", lambda: pressure)
+    muse._serve()
+    assert local.call_args.args[0][-2:] == ["--prefix-cache-entries", entries]
+    assert muse._idle_limit(300, pressure) == limit
+    assert muse._idle_limit(5, pressure) == 5
+
+
+def test_pressure_probe_falls_back_on_failure(monkeypatch):
+    monkeypatch.setattr(muse.sys, "platform", "darwin")
+    probe = Mock(side_effect=[Mock(stdout=b"2\n"), Mock(stdout=b"unknown"), OSError()])
+    monkeypatch.setattr(muse.subprocess, "run", probe)
+    assert muse._memory_pressure() == 2
+    assert muse._memory_pressure() == 1
+    assert muse._memory_pressure() == 1
+
+
+def test_critical_pressure_respects_lease_and_idle_grace(monkeypatch, local):
+    root = muse._root()
+    root.mkdir(parents=True)
+    clock = Mock()
+    now = 0.0
+    clock.monotonic.side_effect = lambda: now
+    monkeypatch.setattr(muse, "time", clock)
+    monkeypatch.setattr(muse, "_memory_pressure", lambda: 4)
+    stop = Mock()
+    monkeypatch.setattr(muse, "_stop", stop)
+    with muse._lock_file(".looplane-lease") as gate:
+        assert muse._try_lock(gate, shared=True)
+
+        def tick(seconds):
+            nonlocal now
+            now += seconds
+            if now == 30:
+                gate.close()
+            assert now < 46
+
+        clock.sleep.side_effect = tick
+        muse._watch(300)
+    stop.assert_called_once()
+    assert now == 45
