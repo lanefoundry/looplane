@@ -12,4 +12,4 @@ def resolve_mode(provider: str | None, override: str | None = None) -> str:
     legacy = os.getenv("LOOPLANE_TOOL_SEARCH")
     if legacy is not None:
         return "fast" if legacy == "1" else "full"
-    return "balanced" if provider == "muse-local" else "full"
+    return "balanced" if provider in {"muse-local", "qwen4-local"} else "full"

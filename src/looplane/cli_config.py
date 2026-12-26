@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from looplane.events import atomic_write_json
 
@@ -17,6 +17,7 @@ SUPPORTED_PROVIDERS = frozenset(
         "gemini",
         "ollama",
         "muse-local",
+        "qwen4-local",
         "openai-codex",
         "openai-compatible",
         "workers-ai",
@@ -69,6 +70,7 @@ class CliConfig(BaseModel):
     fallback_models: tuple[str, ...] = ()
     sandbox_read_roots: tuple[str, ...] = ()
     thinking_level: str | None = None
+    model_thinking_levels: dict[str, str] = Field(default_factory=dict)
     # MCP servers the operator explicitly approved (project .mcp.json / user
     # mcp.json). Persisted here so approval survives new shells; the
     # LOOPLANE_MCP_ALLOWLIST env var is still honored and unioned at load time.
@@ -200,6 +202,12 @@ class CliConfig(BaseModel):
                 raise ValueError("sandbox_read_roots entries must be printable paths")
             normalized.append(normalized_root)
         return tuple(dict.fromkeys(normalized))
+
+    def model_effort(self, provider: str | None, model: str | None) -> str | None:
+        from looplane.thinking_levels import levels
+
+        saved = self.model_thinking_levels.get(f"{provider}/{model}")
+        return saved if saved in levels(provider) else None
 
     @field_validator("thinking_level")
     @classmethod

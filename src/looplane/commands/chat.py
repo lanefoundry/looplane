@@ -131,6 +131,8 @@ def chat(
                     else (current.model if selected_provider == current.provider else None)
                 ),
                 api_url=api_url,
+                thinking_level=current.thinking_level,
+                model_thinking_levels=current.model_thinking_levels,
                 deny_rules=current.deny_rules,
                 allow_rules=current.allow_rules,
                 sandbox_profile=current.sandbox_profile,
@@ -178,13 +180,16 @@ def chat(
                 await runtime_factory.warmup(services.runtime.terminal_context_id(tui_app))
 
         runtimes = runtime_registry.runtime_options()
-        from looplane import muse_local
+        from looplane.local_models import LOCAL_MODELS
 
         runtime_models = runtime_registry.runtime_model_map()
-        if muse_local.installed():
+        local_options = tuple(
+            (entry.label, entry.key) for entry in LOCAL_MODELS.values() if entry.installed()
+        )
+        if local_options:
             runtime_models["looplane-agent"] = (
                 *runtime_models.get("looplane-agent", ()),
-                ("Muse Glimmer 1.5 · Local (Metal)", "muse-local/glimmer_1_5"),
+                *local_options,
             )
         services.startup.mark("runtime_discovered")
 
@@ -238,6 +243,8 @@ def chat(
             provider=preferred_provider,
             model=current.model if preferred_provider == current.provider else None,
             api_url=api_url,
+            thinking_level=current.thinking_level,
+            model_thinking_levels=current.model_thinking_levels,
             deny_rules=current.deny_rules,
             allow_rules=current.allow_rules,
             sandbox_profile=current.sandbox_profile,
@@ -274,6 +281,7 @@ def chat(
             allow_custom_provider_endpoint=allow_custom_provider_endpoint,
             experimental_subscription=experimental_subscription,
         )
+        _apply_model_effort(current_config, provider, model, selected_model)
         task = TaskContract(
             repository=repository,
             instruction=instruction,
@@ -383,6 +391,7 @@ def run(
         experimental_subscription=experimental_subscription,
         dialect_flag=dialect,
     )
+    _apply_model_effort(current_config, provider, model, selected_model)
     try:
         result = asyncio.run(
             _bootstrap._run_and_close(
@@ -409,3 +418,11 @@ def run(
     typer.echo(result.model_dump_json(indent=2))
     if result.status != "completed":
         raise typer.Exit(code=1)
+
+
+def _apply_model_effort(config: CliConfig, provider: str, model: str, selected: object) -> None:
+    from looplane.thinking_levels import EffortControl
+
+    level = config.model_effort(provider, model)
+    if level and isinstance(selected, EffortControl):
+        selected.set_effort(level)

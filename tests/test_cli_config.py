@@ -56,6 +56,7 @@ async def test_cli_config_round_trip_is_strict_non_secret_and_private(tmp_path: 
         "sandbox_backend",
         "sandbox_read_roots",
         "thinking_level",
+        "model_thinking_levels",
         "mcp_allowlist",
     }
 
@@ -212,3 +213,27 @@ def test_explicit_cli_config_load_does_not_validate_cwd_project_policy(
     monkeypatch.chdir(tmp_path)
 
     assert load_cli_config(config_path).provider == "ollama"
+
+
+def test_saved_effort_requires_matching_model_and_supported_level():
+    from looplane.commands.chat import _apply_model_effort
+
+    config = CliConfig(
+        thinking_level="high",
+        model_thinking_levels={
+            "muse-local/glimmer_1_5": "medium",
+            "qwen4-local/qwen4-35b-a3b": "medium",
+        },
+    )
+    assert config.model_effort("muse-local", "other") is None
+    assert config.model_effort("qwen4-local", "qwen4-35b-a3b") is None
+    assert config.model_effort("muse-local", "glimmer_1_5") == "medium"
+    assert config.thinking_level == "high"
+
+    class Model:
+        def set_effort(self, level):
+            self.level = level
+
+    model = Model()
+    _apply_model_effort(config, "muse-local", "glimmer_1_5", model)
+    assert model.level == "medium"

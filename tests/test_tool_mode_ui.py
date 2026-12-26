@@ -55,7 +55,9 @@ async def test_tools_mode_selector_and_turns(tmp_path: Path, monkeypatch):
         await submit(app, pilot, "/tools-mode invalid")
         await submit(app, pilot, "Read the code")
         assert (requests[-1].tool_mode, requests[-1].thinking_level) == ("full", "high")
-        assert app.config == config
+        assert app.config == config.model_copy(
+            update={"model_thinking_levels": {"muse-local/glimmer_1_5": "high"}}
+        )
 
 
 @pytest.mark.asyncio

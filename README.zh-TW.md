@@ -232,9 +232,20 @@ looplane 會為該路徑建立自己的 credential。它不會讀取 `~/.codex`�
 - `/tools-mode balanced` 依照本輪需求，用本機規則預載記憶、網頁、子代理、GitHub 或明確點名的工具。
 - `/tools-mode full` 載入全部可用工具。
 
-Muse 預設 Balanced，其他供應商預設 Full。Fast 和 Balanced 可用 `tool_search` 每次補查最多五項工具，可能多花一輪推論並使快取失效。查找不會增加執行權限。歷史壓縮後可能需要重新查找。
+Muse 和 Qwen4 預設 Balanced，其他供應商預設 Full。Fast 和 Balanced 可用 `tool_search` 每次補查最多五項工具，可能多花一輪推論並使快取失效。查找不會增加執行權限。歷史壓縮後可能需要重新查找。
 
 可在啟動前設定 `LOOPLANE_TOOL_MODE` 為 `fast`、`balanced` 或 `full`。未指定模式時，舊設定 `LOOPLANE_TOOL_SEARCH=1` 對應 Fast，`0` 對應 Full。
+
+### 在 Apple Silicon 使用 Qwen4
+
+安裝支援 Qwen4 和 Metal 的 `llama-server`，再把兩個
+[UD-IQ4_XS GGUF 分片](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS)
+放進 `~/.looplane/models/qwen4/`，或將 `LOOPLANE_QWEN4_MODEL` 設為第一個分片的絕對路徑。
+重新開啟 Looplane，在原生代理輸入 `/model qwen4`，無須 API 金鑰或 Ollama。
+第一次請求會啟動 `127.0.0.1:11442`，使用 16,384 token 上下文、單一推論槽與 120 秒閒置休眠。
+用 `/thinking` 選擇 `off`（預設）、`low`、`high` 或 `xhigh`。
+本機思考力度依模型分別儲存，重啟後仍有效。用 `/thinking default` 還原預設，`/status` 查看實際檔位。
+設定 `LOOPLANE_QWEN4_PREFETCH=0` 可停用預讀明確要求讀取的檔案。請避免同時載入兩個大型模型。可用 `/perf` 查看耗時，目前沒有串流預覽。
 
 ### 在 Apple Silicon 使用 Muse Glimmer 1.5
 
@@ -242,7 +253,7 @@ Muse 預設 Balanced，其他供應商預設 Full。Fast 和 Balanced 可用 `to
 `metal-int4-text/model.pte`。啟動腳本須接受 `PORT=11441` 和 `--context 16384`，
 並在本機回環位址提供 `glimmer_1_5`。開啟 `looplane`，用 `/provider` 或 Ctrl+L
 選 Muse，第一個任務會在需要時自動啟動 Metal 服務，無須 API 金鑰。推理預設為 `low`，
-可用 `/thinking medium` 或 `/thinking high` 調整本次工作階段的推理強度。
+可用 `/thinking medium` 或 `/thinking high` 調整推理強度。Fast 暫時使用 `low`，保留你原先的選擇。
 
 關閉 Looplane 後仍可重用模型，預設閒置五分鐘後釋放。啟動前可用
 `LOOPLANE_MUSE_KEEP_ALIVE` 指定閒置秒數（1–86400），設為 0 則在結束

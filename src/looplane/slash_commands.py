@@ -284,7 +284,7 @@ DEFAULT_COMMANDS: Final[tuple[CommandMetadata, ...]] = (
         SlashCommand.THINKING,
         "Adjust or disable extended thinking.",
         ArgumentExpectation.OPTIONAL,
-        "off|minimal|low|medium|high|xhigh|max",
+        "level",
     ),
     CommandMetadata(
         SlashCommand.TOOLS_MODE,
