@@ -839,11 +839,12 @@ class OpenAICompatibleModel:
         if inband_tools and calls:
             finish_reason = "tool_calls"
         content = message.content
-        if not content and self.provider_name != "muse-local":
+        local_model = self.provider_name in {"muse-local", "qwen4-local"}
+        if not content and not local_model:
             content = _reasoning_text(message) or content
-        if not content and not calls and self.provider_name == "muse-local":
+        if not content and not calls and local_model:
             raise ProviderError(
-                "Muse returned no visible text or tool calls",
+                f"{self.model_id} returned no visible text or tool calls",
                 kind=ProviderErrorKind.RETRYABLE,
                 provider_name=self.provider_name,
             )

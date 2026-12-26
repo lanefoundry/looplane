@@ -13,8 +13,8 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Select, Static
 
 import looplane.runtime_registry as runtime_registry
-from looplane import muse_local
 from looplane.cli_config import CliConfig
+from looplane.local_models import LOCAL_MODELS
 from looplane.terminal.status_widgets import RuntimeLoadingIndicator
 from looplane.terminal.types import LoadingPhase as LoadingPhase
 from looplane.terminal.types import ProviderOption as ProviderOption
@@ -151,14 +151,15 @@ class OnboardingModal(ModalScreen[TuiConfigurationSelection | None]):
                     classes="hint",
                 )
                 with VerticalScroll(id="overview-list"):
-                    if self.locked_provider in (None, "muse-local") and "muse-local" in dict(
-                        self.providers
-                    ):
-                        yield Button(
-                            self._provider_label("muse-local"),
-                            id="overview-muse-local",
-                            classes="overview-entry",
-                        )
+                    for local_id in LOCAL_MODELS:
+                        if self.locked_provider in (None, local_id) and local_id in dict(
+                            self.providers
+                        ):
+                            yield Button(
+                                self._provider_label(local_id),
+                                id=f"overview-{local_id}",
+                                classes="overview-entry",
+                            )
                     for configured in self._configured_native_providers():
                         icon = self._status_icon(configured)
                         yield Button(
@@ -311,9 +312,9 @@ class OnboardingModal(ModalScreen[TuiConfigurationSelection | None]):
             not looplane_runtime and not external_options
         )
         adapter = runtime_registry.RUNTIME_REGISTRY.get(runtime)
-        local = looplane_runtime and provider == "muse-local"
+        local = looplane_runtime and provider in LOCAL_MODELS
         if local:
-            hint = "Muse Glimmer 1.5 runs locally on Metal. No API key required."
+            hint = f"{self._provider_label(provider)} · No API key required."
         elif adapter is None:
             hint = ""
         elif looplane_runtime:
@@ -618,8 +619,8 @@ class OnboardingModal(ModalScreen[TuiConfigurationSelection | None]):
 
     def _dismiss_native_runtime(self, *, persist: bool) -> None:
         provider = self._active_provider or self._initial_provider()
-        if provider == "muse-local":
-            model = muse_local.MODEL_ID
+        if provider in LOCAL_MODELS:
+            model = LOCAL_MODELS[provider].model
         elif self.defer_model:
             model = (
                 self.current.model
@@ -641,7 +642,7 @@ class OnboardingModal(ModalScreen[TuiConfigurationSelection | None]):
             return
         api_url = (
             self.current.api_url
-            if self.current.provider == provider and provider != "muse-local"
+            if self.current.provider == provider and provider not in LOCAL_MODELS
             else None
         )
         self.dismiss(
@@ -653,6 +654,7 @@ class OnboardingModal(ModalScreen[TuiConfigurationSelection | None]):
                     model=model,
                     api_url=api_url,
                     thinking_level=self.current.thinking_level,
+                    model_thinking_levels=self.current.model_thinking_levels,
                 ),
                 persist=persist,
             )
@@ -673,9 +675,12 @@ class OnboardingModal(ModalScreen[TuiConfigurationSelection | None]):
         if button_id == "overview-add":
             await self._goto_step("connection")
             return
-        if button_id == "overview-muse-local":
+        if (
+            button_id.startswith("overview-")
+            and button_id.removeprefix("overview-") in LOCAL_MODELS
+        ):
             self.query_one("#runtime", Select).value = "looplane-agent"
-            self.query_one("#provider", Select).value = "muse-local"
+            self.query_one("#provider", Select).value = button_id.removeprefix("overview-")
             await self._goto_step("connection")
             return
         if button_id.startswith("overview-"):
@@ -686,7 +691,7 @@ class OnboardingModal(ModalScreen[TuiConfigurationSelection | None]):
             await self._advance_from_connection()
             return
         if button_id in {"connection-use-once", "connection-save"}:
-            if self._active_runtime == "looplane-agent" and self._active_provider == "muse-local":
+            if self._active_runtime == "looplane-agent" and self._active_provider in LOCAL_MODELS:
                 self._dismiss_native_runtime(persist=button_id == "connection-save")
             else:
                 self._dismiss_external_runtime(persist=button_id == "connection-save")

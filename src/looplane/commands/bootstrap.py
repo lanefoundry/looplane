@@ -217,6 +217,13 @@ def _model_from_env(
 
     force = dialect_flag if dialect_flag != "auto" else None
 
+    if provider == "qwen4-local":
+        from looplane import qwen4_local
+        from looplane.qwen4_model import Qwen4Model
+
+        if model != qwen4_local.MODEL_ID or base_url not in (None, qwen4_local.BASE_URL):
+            raise ValueError("Qwen4 local requires the built-in model and loopback endpoint")
+        return Qwen4Model(model, None)
     if provider == "muse-local":
         from looplane.muse_model import MuseModel
 
@@ -595,15 +602,17 @@ class ChatRuntimeFactory:
             allow_custom_provider_endpoint=self.allow_custom_provider_endpoint,
             experimental_subscription=self.experimental_subscription,
         )
+        from looplane import thinking_levels
         from looplane.tool_modes import resolve_mode
 
         mode = resolve_mode(request.provider, request.tool_mode)
-        local = request.provider == "muse-local"
-        if local:
-            from looplane.muse_model import MuseModel
+        from looplane.local_models import LOCAL_MODELS
 
-            if isinstance(selected_model, MuseModel):
-                selected_model.set_effort("low" if mode == "fast" else request.thinking_level)
+        local = request.provider in LOCAL_MODELS
+        if local and isinstance(selected_model, thinking_levels.EffortControl):
+            selected_model.set_effort(
+                thinking_levels.effective_level(request.provider, request.thinking_level, mode)
+            )
         reviewer = None if local else self.model_selection.build_review_model(request.provider)
         if request.continuation_run_dir is not None:
             run_root_for_call: Path = request.continuation_run_dir.parent

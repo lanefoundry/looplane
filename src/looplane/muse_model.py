@@ -8,7 +8,7 @@ import httpx
 from openai import AsyncOpenAI
 from openai.lib.streaming.chat import ChatCompletionStreamState
 
-from looplane import muse_local
+from looplane import muse_local, thinking_levels
 from looplane.contracts import ConversationItem, Message, ModelTurn, ToolDefinition, ToolObservation
 from looplane.models import OpenAICompatibleModel, ProviderError, ProviderErrorKind
 from looplane.prompts import CODING_AGENT_SYSTEM_PROMPT, render_tool_prompt_context
@@ -125,7 +125,9 @@ class MuseModel(OpenAICompatibleModel):
         self._owns_client = True
 
     def set_effort(self, level: str | None) -> None:
-        self._extra_body["reasoning_effort"] = level if level in ("medium", "high") else "low"
+        self._extra_body["reasoning_effort"] = thinking_levels.effective_level(
+            self.provider_name, level, "balanced"
+        )
 
     async def _create_completion(self, request: dict[str, Any]) -> Any:
         emit = preview_sink.get()

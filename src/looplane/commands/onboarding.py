@@ -15,6 +15,7 @@ from looplane.cli_config import (
 )
 from looplane.commands import bootstrap as _bootstrap
 from looplane.commands.ports import CommandServices
+from looplane.local_models import LOCAL_MODELS
 
 OLLAMA_TAGS_URL = "http://127.0.0.1:11434/api/tags"
 
@@ -42,11 +43,9 @@ ONBOARDING_PROVIDERS = (
 
 def onboarding_providers() -> tuple[tuple[str, str], ...]:
     """Discover the local model at setup time, keeping existing provider numbers stable."""
-    from looplane import muse_local
-
-    if muse_local.installed():
-        return (*ONBOARDING_PROVIDERS, ("muse-local", "Muse Glimmer 1.5 · Local (Metal)"))
-    return ONBOARDING_PROVIDERS
+    return ONBOARDING_PROVIDERS + tuple(
+        (provider, entry.label) for provider, entry in LOCAL_MODELS.items() if entry.installed()
+    )
 
 
 def _fetch_ollama_models() -> tuple[str, ...]:
@@ -127,10 +126,8 @@ def _choose_provider(*, current: str | None, ollama_models: tuple[str, ...]) -> 
 
 
 def _choose_model(*, provider: str, current: str | None, ollama_models: tuple[str, ...]) -> str:
-    if provider == "muse-local":
-        from looplane import muse_local
-
-        return muse_local.MODEL_ID
+    if provider in LOCAL_MODELS:
+        return LOCAL_MODELS[provider].model
     if provider == "ollama" and ollama_models:
         choices = list(dict.fromkeys(([current] if current else []) + list(ollama_models)))
         typer.secho("\nChoose a model", bold=True)
@@ -178,13 +175,16 @@ def _interactive_setup(
         current=prior_model,
         ollama_models=ollama_models,
     )
-    api_url = current.api_url if current.provider == provider and provider != "muse-local" else None
+    api_url = (
+        current.api_url if current.provider == provider and provider not in LOCAL_MODELS else None
+    )
     configured = CliConfig(
         runtime="looplane-agent",
         provider=provider,
         model=model,
         api_url=api_url,
         thinking_level=current.thinking_level,
+        model_thinking_levels=current.model_thinking_levels,
         deny_rules=current.deny_rules,
         allow_rules=current.allow_rules,
         sandbox_profile=current.sandbox_profile,
@@ -257,10 +257,8 @@ def configure(
             resolved_fallbacks = tuple(fallback_model)
         else:
             resolved_fallbacks = current.fallback_models
-        if provider == "muse-local":
-            from looplane import muse_local
-
-            model = muse_local.MODEL_ID
+        if provider in LOCAL_MODELS:
+            model = LOCAL_MODELS[provider].model
             clear_api_url = True
         updated = CliConfig(
             runtime="looplane-agent",
@@ -274,6 +272,7 @@ def configure(
             ),
             fallback_models=resolved_fallbacks,
             thinking_level=current.thinking_level,
+            model_thinking_levels=current.model_thinking_levels,
             deny_rules=current.deny_rules,
             allow_rules=current.allow_rules,
             sandbox_profile=current.sandbox_profile,

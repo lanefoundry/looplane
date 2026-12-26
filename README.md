@@ -314,7 +314,7 @@ The selection lasts until you switch providers or exit.
   for memory, web, delegation, GitHub, and explicit tool names.
 - `full` sends all available tools.
 
-Muse defaults to Balanced. Other providers default to Full. In Fast and
+Muse and Qwen4 default to Balanced. Other providers default to Full. In Fast and
 Balanced, `tool_search` can add up to five matching tools on the next turn.
 This can cost an extra inference and invalidate cached input. Discovery
 does not grant execution permission. Compaction can require a new search.
@@ -323,6 +323,20 @@ Set `LOOPLANE_TOOL_MODE=fast|balanced|full` (choose one value) to change
 the startup default. Legacy `LOOPLANE_TOOL_SEARCH=1` selects Fast and
 `0` selects Full when no mode is specified.
 
+### Qwen4 on Apple Silicon
+
+Install a Qwen4-capable Metal build of `llama-server`. Put both
+[UD-IQ4_XS GGUF shards](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS)
+in `~/.looplane/models/qwen4/`, or set `LOOPLANE_QWEN4_MODEL` to the absolute
+path of the first GGUF shard. Restart Looplane and use `/model qwen4` in
+the native agent. No API key or Ollama is required. The server starts on
+demand at `127.0.0.1:11442` with a 16,384-token context, one slot, and
+120-second idle sleep. Use `/thinking` to pick `off` (default), `low`, `high` or `xhigh`.
+Local thinking levels are saved per model across restarts. Use `/thinking default` to reset
+and `/status` to check the active level. To disable prefetch of explicitly requested
+files, set `LOOPLANE_QWEN4_PREFETCH=0`. Avoid running two large models at once.
+Use `/perf` for request and tool timings. This adapter does not stream previews.
+
 ### Muse Glimmer 1.5 on Apple Silicon
 
 With a trusted local installation in `~/muse-glimmer-test/meta/` containing
@@ -330,7 +344,7 @@ With a trusted local installation in `~/muse-glimmer-test/meta/` containing
 in `/provider` or Ctrl+L. The launcher must accept `PORT=11441` and
 `--context 16384` and serve `glimmer_1_5` on loopback. No API key is needed.
 The first task starts Metal if needed. Use `/thinking medium` or
-`/thinking high` to change the default `low` in this session.
+`/thinking high` to override the default `low`. Fast temporarily uses `low` without replacing your preference.
 
 Looplane keeps the server warm for five idle minutes across launches.
 Set `LOOPLANE_MUSE_KEEP_ALIVE` before launch to change the idle time in

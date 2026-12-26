@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 from uuid import uuid4
 
+from looplane import thinking_levels
 from looplane.agent import (
     completion,
     context,
@@ -96,6 +97,7 @@ from looplane.execution.capture import bounded_text
 from looplane.execution.environment import sanitized_subprocess_env
 from looplane.execution.local_process import run_local_process as run_bounded_command
 from looplane.hooks import HookDecision, HookEventName, HookRunner, load_project_hook_runner
+from looplane.local_models import LOCAL_MODELS
 from looplane.mcp_client import load_native_mcp_server_configs
 from looplane.models import ModelProvider, ProviderError, ProviderErrorKind
 from looplane.permissions import PermissionGuard
@@ -247,7 +249,8 @@ class AgentRunner:
     ) -> None:
         self.task = task
         self.tool_mode = resolve_mode(model.provider_name, tool_mode)
-        local = model.provider_name == "muse-local"
+        local_model = LOCAL_MODELS.get(model.provider_name)
+        local = local_model is not None
         # Explicit text mode remains available on follow-ups. Never guess the intent
         # of a short reply that may depend on prior actions or on an attachment.
         self._text_only = local and (
@@ -264,11 +267,11 @@ class AgentRunner:
         )
         self._prefetch_paths = (
             muse_intent.explicit_read_paths(task.instruction)
-            if local
+            if local_model is not None
             and not self._text_only
             and initial_messages is None
             and not task.attachments
-            and os.getenv("LOOPLANE_MUSE_PREFETCH") != "0"
+            and os.getenv(f"LOOPLANE_{local_model.alias.upper()}_PREFETCH") != "0"
             else ()
         )
         self._use_tool_search = self.tool_mode != "full" and not self._text_only
@@ -276,8 +279,8 @@ class AgentRunner:
         self._preload = (
             tool_search.plan(task.instruction) if self.tool_mode == "balanced" else frozenset()
         )
-        if self.tool_mode == "fast" and model.provider_name == "muse-local":
-            thinking_level = "low"
+        if self.tool_mode == "fast":
+            thinking_level = thinking_levels.fast_level(model.provider_name) or thinking_level
         self._thinking_level = thinking_level
         self._forked_messages = initial_messages
         self.model_retry_delay = self._retry_delay

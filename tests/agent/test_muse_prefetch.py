@@ -33,7 +33,11 @@ def task(repo, instruction, paths=("src/**",)):
     )
 
 
-async def test_muse_first_turn_can_edit_prefetched_file(tiny_bug_repo, tmp_path):
+@pytest.mark.parametrize("provider", ["muse-local", "qwen4-local"])
+async def test_local_first_turn_can_edit_prefetched_file(
+    tiny_bug_repo, tmp_path, monkeypatch, provider
+):
+    monkeypatch.setattr(Local, "provider_name", provider)
     model = Local(
         [
             ModelTurn(

@@ -102,9 +102,9 @@ async def test_local_thinking_does_not_override_other_provider(tmp_path: Path) -
         ]
         await pilot.press("down", "enter")
         await pilot.pause()
-        assert app._muse_effort == "medium"
+        assert app._local_effort == "medium"
         app.query_one("#task", MessageComposer).load_text("/thinking max")
         await pilot.press("enter")
         await pilot.pause()
-        assert app._muse_effort == "medium"
+        assert app._local_effort == "medium"
         assert app.config.thinking_level == "high"
